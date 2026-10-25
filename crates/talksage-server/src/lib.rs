@@ -215,31 +215,13 @@ async fn test_aliyun_asr_api(State(state): State<ServerState>, headers: axum::ht
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let cfg = state.config.snapshot();
-    let key_id = body.access_key_id.clone().unwrap_or(cfg.asr.aliyun_access_key_id.clone());
-    // 设置页拿到的是掩码（GET /config 打码）：原样提交 = 用已存的密钥去验签。
-    let key_secret = talksage_config::resolve_secret_input(
-        body.access_key_secret.as_deref(),
-        &cfg.asr.aliyun_access_key_secret,
-    );
-    let app_key = body.app_key.clone().unwrap_or(cfg.asr.aliyun_app_key.clone());
-    if key_id.trim().is_empty() || key_secret.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "请先填写 AccessKey ID 和 AccessKey Secret" }))).into_response();
-    }
-    let key_id = key_id.trim().to_string();
-    let key_secret = key_secret.trim().to_string();
-    match talksage_asr::aliyun::verify_aliyun_credentials(&key_id, &key_secret).await {
-        Ok(expire) => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let valid_for = expire.saturating_sub(now);
-            (StatusCode::OK, Json(serde_json::json!({
-                "ok": true, "expire_at": expire, "valid_for_secs": valid_for, "app_key": app_key,
-            }))).into_response()
-        }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("阿里云 ASR 验证失败: {e}") }))).into_response(),
+    match state
+        .service
+        .test_aliyun_asr(body.access_key_id.as_deref(), body.access_key_secret.as_deref(), body.app_key.as_deref())
+        .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => op_error_response(e),
     }
 }
 
@@ -849,22 +831,16 @@ async fn test_llm_api(State(state): State<ServerState>, headers: axum::http::Hea
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let snapshot = state.config.snapshot();
-    let provider = body.provider.clone().unwrap_or(snapshot.llm.default.clone());
-    let Some(cfg) = snapshot.llm.providers.get(&provider) else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("未知 provider: {provider}") }))).into_response();
-    };
-    let proxy = snapshot.network.proxy_url().map(str::to_string);
-    let llm = talksage_llm::OpenAICompatProvider::new(
-        // 同上：空或掩码都回落到配置里已存的 key。
-        talksage_config::resolve_secret_input(body.api_key.as_deref(), &cfg.api_key),
-        body.model.clone().unwrap_or_else(|| cfg.model.clone()),
-        body.base_url.clone().unwrap_or_else(|| cfg.base_url.clone().unwrap_or_else(|| "https://api.deepseek.com/v1".to_string())),
-    ).with_proxy(proxy);
+    let service = state.service.clone();
+    let body = body.0;
     // 网络调用放进阻塞线程池，别占 tokio worker
-    match tokio::task::spawn_blocking(move || llm.test_connection()).await {
+    let result = tokio::task::spawn_blocking(move || {
+        service.test_llm(body.provider.as_deref(), body.base_url.as_deref(), body.model.as_deref(), body.api_key.as_deref())
+    })
+    .await;
+    match result {
         Ok(Ok(())) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
-        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("LLM 检查失败: {e}") }))).into_response(),
+        Ok(Err(e)) => op_error_response(e),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": format!("检查线程失败: {e}") }))).into_response(),
     }
 }

@@ -714,30 +714,11 @@ async fn test_aliyun_asr(
     app_key: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    let cfg = state.config.snapshot();
-    let key_id = access_key_id.unwrap_or(cfg.asr.aliyun_access_key_id.clone());
-    let key_secret = access_key_secret.unwrap_or(cfg.asr.aliyun_access_key_secret.clone());
-    let app_key = app_key.unwrap_or(cfg.asr.aliyun_app_key.clone());
-    if key_id.trim().is_empty() || key_secret.trim().is_empty() {
-        return Err("请先填写 AccessKey ID 和 AccessKey Secret".into());
-    }
-    let key_id = key_id.trim().to_string();
-    let key_secret = key_secret.trim().to_string();
-    let expire = talksage_asr::aliyun::verify_aliyun_credentials(&key_id, &key_secret)
+    state
+        .service
+        .test_aliyun_asr(access_key_id.as_deref(), access_key_secret.as_deref(), app_key.as_deref())
         .await
-        .map_err(|e| format!("阿里云 ASR 验证失败: {e}"))?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let valid_for = expire.saturating_sub(now);
-    log::info!("阿里云 ASR 凭据验证通过: token 有效期剩余 {valid_for}s app_key={app_key}");
-    Ok(serde_json::json!({
-        "ok": true,
-        "expire_at": expire,
-        "valid_for_secs": valid_for,
-        "app_key": app_key,
-    }))
+        .map_err(|e| e.to_string())
 }
 
 /// 打开系统文件对话框，选择支持的录音/会议媒体文件。
@@ -874,21 +855,10 @@ fn test_llm(
     api_key: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    let snapshot = state.config.snapshot();
-    let cfg = snapshot
-        .llm
-        .providers
-        .get(&provider)
-        .ok_or_else(|| format!("未知 provider: {provider}"))?;
-    let proxy = snapshot.network.proxy_url().map(str::to_string);
-    let llm = talksage_llm::OpenAICompatProvider::new(
-        api_key
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| cfg.api_key.clone()),
-        model.unwrap_or_else(|| cfg.model.clone()),
-        base_url.unwrap_or_else(|| cfg.base_url.clone().unwrap_or_else(|| "https://api.deepseek.com/v1".to_string())),
-    ).with_proxy(proxy);
-    llm.test_connection().map_err(|e| format!("LLM 检查失败: {e}"))
+    state
+        .service
+        .test_llm(Some(&provider), base_url.as_deref(), model.as_deref(), api_key.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 /// 代理连通性测试：向目标地址发 HEAD 请求，检查代理是否可达。
