@@ -256,7 +256,7 @@ flowchart LR
 - **慢路径隔离**：单会话固定 2 个 worker、有界队列 32；满载丢弃新的慢任务，panic 隔离，15 秒后的结果丢弃。同步骨架和实时转写不受慢 LLM 拖累
 - **落库**：committed 段、术语、翻译、流统计进入容量 256 的 `SessionWriter`；SQLite 串行写入。停止时通过 FIFO `Shutdown` 排空队列，再运行 finalizer
 - **会后**：纪要 / 三段式智能纪要在 `talksage-notes`（不是 plugin）；质量评估与 Webhook 是 finalizer，后者默认关闭
-- **会话用例**：`generate_notes` / `generate_trio_notes` / `generate_highlights` / `save_config` 在 `crates/talksage-pipeline/src/session_ops.rs`，是 `TalkSageService` 的方法。Tauri、HTTP、CLI 只做参数解析并映射错误：`OpError`（`NotConfigured` / `Invalid` / `NotFound` / `Internal`）对应 HTTP 400 / 400 / 404 / 500，`SaveConfigError::InvalidPlugins` 对应 400 并带 `issues`。新增会话级用例写在这里，不要在适配器里重新组装 LLM、知识检索和落库
+- **会话用例**：`generate_notes` / `generate_trio_notes` / `generate_highlights` / `save_config` / 导出（`export_markdown` / `export_text` / `master_recording_path` / `write_export` / `copy_export_audio`）在 `crates/talksage-pipeline/src/session_ops.rs`，GPU 与评测状态（`gpu_status` / `asr_bench_report`）在 `status_ops.rs`，都是 `TalkSageService` 的方法。导出的载体差异保留：Tauri 写文件到 `exports/` 并返回路径，HTTP 直接返回内容或文件流。Tauri、HTTP、CLI 只做参数解析并映射错误：`OpError`（`NotConfigured` / `Invalid` / `NotFound` / `Internal`）对应 HTTP 400 / 400 / 404 / 500，`SaveConfigError::InvalidPlugins` 对应 400 并带 `issues`。新增会话级用例写在这里，不要在适配器里重新组装 LLM、知识检索和落库
 
 ### 8.4 会话域（talksage-session）
 

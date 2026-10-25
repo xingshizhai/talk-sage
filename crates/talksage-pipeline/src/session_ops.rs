@@ -4,6 +4,7 @@
 //! [`OpError`] 映射成 IPC 字符串、HTTP 状态码或进程退出码。
 
 use std::fmt;
+use std::path::PathBuf;
 
 use talksage_notes::{NotesGenerator, TrioGenerator, TrioSummary};
 use talksage_plugins::PluginConfigIssue;
@@ -147,6 +148,59 @@ impl TalkSageService {
             .map_err(|e| OpError::Internal(format!("要点整理失败: {e}")))
     }
 
+    fn session_detail(&self, session_id: i64) -> Result<talksage_session::SessionDetail, OpError> {
+        self.session_store()?
+            .get_session(session_id)
+            .map_err(|e| OpError::NotFound(format!("读取会话 #{session_id} 失败: {e}")))
+    }
+
+    /// 会话导出为 Markdown 单文件内容（不落盘）。
+    pub fn export_markdown(&self, session_id: i64) -> Result<String, OpError> {
+        Ok(talksage_session::export_markdown(&self.session_detail(session_id)?))
+    }
+
+    /// 会话导出为纯文本转写内容（不落盘）。
+    pub fn export_text(&self, session_id: i64) -> Result<String, OpError> {
+        Ok(talksage_session::export_transcript_text(&self.session_detail(session_id)?))
+    }
+
+    /// 会话完整录音（master wav）的源文件路径。没有录音或文件缺失时返回可读错误。
+    pub fn master_recording_path(&self, session_id: i64) -> Result<PathBuf, OpError> {
+        let detail = self.session_detail(session_id)?;
+        let master = detail
+            .meta
+            .as_ref()
+            .and_then(|m| m.master_recording.clone())
+            .ok_or_else(|| OpError::NotFound("该会话没有完整录音（可能未开启录音，或录音文件缺失）".into()))?;
+        let src = PathBuf::from(master);
+        if !src.is_file() {
+            return Err(OpError::NotFound(format!("录音文件不存在: {}", src.display())));
+        }
+        Ok(src)
+    }
+
+    /// 导出目录 `<data_dir>/sessions/{id}/exports`，不存在则创建。
+    fn exports_dir(&self, session_id: i64) -> Result<PathBuf, OpError> {
+        let dir = talksage_config::session_exports_dir(self.config().data_dir(), session_id);
+        std::fs::create_dir_all(&dir).map_err(|e| OpError::Internal(format!("创建导出目录失败: {e}")))?;
+        Ok(dir)
+    }
+
+    /// 把导出内容写入 `exports/session-{id}.{ext}`，返回文件路径。
+    pub fn write_export(&self, session_id: i64, ext: &str, content: &str) -> Result<PathBuf, OpError> {
+        let path = self.exports_dir(session_id)?.join(format!("session-{session_id}.{ext}"));
+        std::fs::write(&path, content).map_err(|e| OpError::Internal(format!("写入导出文件失败: {e}")))?;
+        Ok(path)
+    }
+
+    /// 把完整录音复制到 `exports/session-{id}.wav`，返回目标路径。
+    pub fn copy_export_audio(&self, session_id: i64) -> Result<PathBuf, OpError> {
+        let src = self.master_recording_path(session_id)?;
+        let dst = self.exports_dir(session_id)?.join(format!("session-{session_id}.wav"));
+        std::fs::copy(&src, &dst).map_err(|e| OpError::Internal(format!("复制录音失败: {e}")))?;
+        Ok(dst)
+    }
+
     /// 校验并保存前端提交的配置更新，随后刷新知识库索引。
     ///
     /// 校验失败时配置文件不变。载体特有的收尾（如桌面端刷新录音 asset scope）
@@ -256,5 +310,36 @@ mod tests {
         let updates = serde_json::json!({ "llm": { "default": "ollama" } });
         svc.save_config(&updates).unwrap();
         assert_eq!(svc.config().snapshot().llm.default, "ollama");
+    }
+
+    #[test]
+    fn exports_report_missing_session_and_missing_recording() {
+        let (svc, _dir) = service(Config::default());
+        assert!(matches!(svc.export_markdown(999), Err(OpError::NotFound(_))));
+        assert!(matches!(svc.export_text(999), Err(OpError::NotFound(_))));
+        assert!(matches!(svc.master_recording_path(999), Err(OpError::NotFound(_))));
+
+        let id = svc.sessions().unwrap().start_session(1_700_000_000).unwrap();
+        assert!(svc.export_markdown(id).is_ok());
+        let err = svc.master_recording_path(id).unwrap_err();
+        assert!(matches!(err, OpError::NotFound(_)));
+        assert!(err.to_string().contains("没有完整录音"));
+    }
+
+    #[test]
+    fn write_export_creates_file_under_session_exports_dir() {
+        let (svc, dir) = service(Config::default());
+        let id = svc.sessions().unwrap().start_session(1_700_000_000).unwrap();
+        let text = svc.export_text(id).unwrap();
+        let path = svc.write_export(id, "txt", &text).unwrap();
+        assert!(path.starts_with(&dir.0));
+        assert_eq!(path.file_name().unwrap().to_string_lossy(), format!("session-{id}.txt"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
+
+    #[test]
+    fn asr_bench_report_is_empty_object_without_a_saved_report() {
+        let (svc, _dir) = service(Config::default());
+        assert_eq!(svc.asr_bench_report(), serde_json::json!({}));
     }
 }

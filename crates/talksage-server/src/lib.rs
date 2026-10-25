@@ -199,36 +199,7 @@ async fn gpu_status_handler(
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let gpu = talksage_asr::GpuBackend::detect();
-    let cfg = state.config.snapshot();
-    let route = talksage_asr::resolve_asr_route(
-        &cfg.asr.asr_mode,
-        &cfg.asr.backend,
-        gpu,
-        talksage_asr::CloudCredentials {
-            access_key_id: &cfg.asr.aliyun_access_key_id,
-            access_key_secret: &cfg.asr.aliyun_access_key_secret,
-            app_key: &cfg.asr.aliyun_app_key,
-        },
-    );
-    let route_error = route.as_ref().err().map(ToString::to_string);
-    if let Some(error) = &route_error {
-        log::warn!(
-            "ASR 状态查询发现路由不可用: physical_gpu={} runtime_backend={} mode={} configured_backend={} error={} note={}",
-            talksage_asr::GpuBackend::hardware_candidate(), gpu.display_name(), cfg.asr.asr_mode,
-            cfg.asr.backend, error, talksage_asr::GpuBackend::availability_note()
-        );
-    }
-    Json(serde_json::json!({
-        "backend": gpu.provider_str(),
-        "display_name": gpu.display_name(),
-        "hardware_candidate": talksage_asr::GpuBackend::hardware_candidate(),
-        "availability_note": talksage_asr::GpuBackend::availability_note(),
-        "is_accelerated": gpu.is_accelerated(),
-        "effective_route": route.as_ref().ok().map(|r| r.display_name()),
-        "route_error": route_error,
-    }))
-    .into_response()
+    Json(state.service.gpu_status()).into_response()
 }
 
 /// 验证阿里云 ASR 凭据（设置页「检查」按钮）。body 可选覆盖 AccessKey/AppKey
@@ -322,12 +293,7 @@ async fn asr_bench_api(State(state): State<ServerState>, headers: axum::http::He
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let path = state.config.data_dir().join("bench").join("latest.json");
-    let body = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    Json(body).into_response()
+    Json(state.service.asr_bench_report()).into_response()
 }
 
 async fn asr_models_api(State(state): State<ServerState>, headers: axum::http::HeaderMap) -> impl IntoResponse {
@@ -954,16 +920,15 @@ async fn export_session_api(State(state): State<ServerState>, headers: axum::htt
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let Ok(detail) = state.sessions.get_session(id) else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "会话不存在" }))).into_response();
-    };
-    let md = talksage_session::export_markdown(&detail);
-    (
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/markdown; charset=utf-8"))],
-        md,
-    )
-        .into_response()
+    match state.service.export_markdown(id) {
+        Ok(md) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/markdown; charset=utf-8"))],
+            md,
+        )
+            .into_response(),
+        Err(e) => op_error_response(e),
+    }
 }
 
 /// 导出纯文本转写（无 Markdown 标记）。
@@ -971,16 +936,15 @@ async fn export_session_text_api(State(state): State<ServerState>, headers: axum
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let Ok(detail) = state.sessions.get_session(id) else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "会话不存在" }))).into_response();
-    };
-    let text = talksage_session::export_transcript_text(&detail);
-    (
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/plain; charset=utf-8"))],
-        text,
-    )
-        .into_response()
+    match state.service.export_text(id) {
+        Ok(text) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/plain; charset=utf-8"))],
+            text,
+        )
+            .into_response(),
+        Err(e) => op_error_response(e),
+    }
 }
 
 /// 导出完整录音（master wav）为文件下载。
@@ -988,16 +952,10 @@ async fn export_session_audio_api(State(state): State<ServerState>, headers: axu
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let Ok(detail) = state.sessions.get_session(id) else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "会话不存在" }))).into_response();
+    let src = match state.service.master_recording_path(id) {
+        Ok(p) => p,
+        Err(e) => return op_error_response(e),
     };
-    let Some(master) = detail.meta.as_ref().and_then(|m| m.master_recording.clone()) else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "该会话没有完整录音（可能未开启录音，或录音文件缺失）" }))).into_response();
-    };
-    let src = std::path::PathBuf::from(&master);
-    if !src.is_file() {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": format!("录音文件不存在: {}", src.display()) }))).into_response();
-    }
     let filename = format!("session-{id}.wav");
     match tokio::fs::read(&src).await {
         Ok(bytes) => {

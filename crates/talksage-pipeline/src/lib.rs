@@ -35,6 +35,7 @@ pub mod speaker;
 mod speaker_assignment;
 mod speaker_change;
 pub mod speaker_diarization;
+mod status_ops;
 mod statistics;
 
 pub use runtime::SessionRuntime;

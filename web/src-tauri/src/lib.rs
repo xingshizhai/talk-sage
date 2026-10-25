@@ -845,12 +845,8 @@ fn generate_trio_notes(session_id: i64, meeting_name: Option<String>, meeting_de
 /// 写入 `<data_dir>/sessions/{id}/exports/session-{id}.md` 并返回内容。
 #[tauri::command]
 fn export_session_markdown(session_id: i64, state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let detail = state.sessions.get_session(session_id).map_err(|e| e.to_string())?;
-    let content = talksage_session::export_markdown(&detail);
-    let dir = talksage_config::session_exports_dir(state.config.data_dir(), session_id);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
-    let path = dir.join(format!("session-{session_id}.md"));
-    std::fs::write(&path, &content).map_err(|e| format!("写入导出文件失败: {e}"))?;
+    let content = state.service.export_markdown(session_id).map_err(|e| e.to_string())?;
+    let path = state.service.write_export(session_id, "md", &content).map_err(|e| e.to_string())?;
     Ok(serde_json::json!({ "path": path.display().to_string(), "content": content }))
 }
 
@@ -858,12 +854,8 @@ fn export_session_markdown(session_id: i64, state: tauri::State<'_, AppState>) -
 /// `<data_dir>/sessions/{id}/exports/session-{id}.txt` 并返回内容。
 #[tauri::command]
 fn export_session_text(session_id: i64, state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let detail = state.sessions.get_session(session_id).map_err(|e| e.to_string())?;
-    let content = talksage_session::export_transcript_text(&detail);
-    let dir = talksage_config::session_exports_dir(state.config.data_dir(), session_id);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
-    let path = dir.join(format!("session-{session_id}.txt"));
-    std::fs::write(&path, &content).map_err(|e| format!("写入导出文件失败: {e}"))?;
+    let content = state.service.export_text(session_id).map_err(|e| e.to_string())?;
+    let path = state.service.write_export(session_id, "txt", &content).map_err(|e| e.to_string())?;
     Ok(serde_json::json!({ "path": path.display().to_string(), "content": content }))
 }
 
@@ -871,78 +863,20 @@ fn export_session_text(session_id: i64, state: tauri::State<'_, AppState>) -> Re
 /// `<data_dir>/sessions/{id}/exports/session-{id}.wav` 并返回路径。无录音时返回可读错误。
 #[tauri::command]
 fn export_session_audio(session_id: i64, state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let detail = state.sessions.get_session(session_id).map_err(|e| e.to_string())?;
-    let master = detail
-        .meta
-        .as_ref()
-        .and_then(|m| m.master_recording.clone())
-        .ok_or_else(|| "该会话没有完整录音（可能未开启录音，或录音文件缺失）".to_string())?;
-    let src = std::path::PathBuf::from(&master);
-    if !src.is_file() {
-        return Err(format!("录音文件不存在: {}", src.display()));
-    }
-    let dir = talksage_config::session_exports_dir(state.config.data_dir(), session_id);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
-    let dst = dir.join(format!("session-{session_id}.wav"));
-    std::fs::copy(&src, &dst).map_err(|e| format!("复制录音失败: {e}"))?;
+    let dst = state.service.copy_export_audio(session_id).map_err(|e| e.to_string())?;
     Ok(dst.display().to_string())
 }
 
 /// 模型评测报告（读取 `talksage bench --save-report` 写入的最新报告，按引擎索引）。
 #[tauri::command]
 fn get_asr_bench(state: tauri::State<'_, AppState>) -> serde_json::Value {
-    let path = state.config.data_dir().join("bench").join("latest.json");
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
+    state.service.asr_bench_report()
 }
 
 /// GPU 后端状态（加速后端探测）。
 #[tauri::command]
 fn get_gpu_status(state: tauri::State<'_, AppState>) -> serde_json::Value {
-    let gpu = talksage_asr::GpuBackend::detect();
-    let cfg = state.config.snapshot();
-    let route = talksage_asr::resolve_asr_route(
-        &cfg.asr.asr_mode,
-        &cfg.asr.backend,
-        gpu,
-        talksage_asr::CloudCredentials {
-            access_key_id: &cfg.asr.aliyun_access_key_id,
-            access_key_secret: &cfg.asr.aliyun_access_key_secret,
-            app_key: &cfg.asr.aliyun_app_key,
-        },
-    );
-    let route_error = route.as_ref().err().map(ToString::to_string);
-    if let Some(error) = &route_error {
-        log::warn!(
-            "ASR 运行状态不可用: physical_gpu={} runtime_backend={} mode={} configured_backend={} error={} note={}",
-            talksage_asr::GpuBackend::hardware_candidate(),
-            gpu.display_name(),
-            cfg.asr.asr_mode,
-            cfg.asr.backend,
-            error,
-            talksage_asr::GpuBackend::availability_note(),
-        );
-    } else {
-        log::info!(
-            "ASR 运行状态: physical_gpu={} runtime_backend={} accelerated={} route={} note={}",
-            talksage_asr::GpuBackend::hardware_candidate(),
-            gpu.display_name(),
-            gpu.is_accelerated(),
-            route.as_ref().map(|r| r.display_name()).unwrap_or("unknown"),
-            talksage_asr::GpuBackend::availability_note(),
-        );
-    }
-    serde_json::json!({
-        "backend": gpu.provider_str(),
-        "display_name": gpu.display_name(),
-        "hardware_candidate": talksage_asr::GpuBackend::hardware_candidate(),
-        "availability_note": talksage_asr::GpuBackend::availability_note(),
-        "is_accelerated": gpu.is_accelerated(),
-        "effective_route": route.as_ref().ok().map(|r| r.display_name()),
-        "route_error": route_error,
-    })
+    state.service.gpu_status()
 }
 
 /// 验证阿里云 ASR 凭据（设置页「检查」按钮）：向阿里云 NLS 请求一个
