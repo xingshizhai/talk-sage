@@ -249,6 +249,7 @@ flowchart LR
 ### 8.3 管道与插件（talksage-pipeline / talksage-plugins）
 
 - **入口**：`TalkSageService::start` / `finish`；内部 `SessionRuntime` 包装 `LivePipeline`（适配器不得 `LivePipeline::new`）
+- **源码布局**（`crates/talksage-pipeline/src`）：`lib.rs` 是 `LivePipeline` 入口与装配；`live_config` 配置类型；`run_loop` 主循环（轮询各流、采集停滞恢复）；`stream_worker` 单流 worker（VAD 切段、ASR 提交、partial/final、说话人状态）；`asr_channel` 每流 ASR 线程通道（有界队列）。这些模块在 crate 内共享字段和方法（`pub(crate)`），对外 API 仍从 crate 根导出
 - **统一接缝**：`EventFilter` 处理同步纯函数过滤；`SegmentObserver` 处理 committed 段，骨架同步而慢任务进入执行器；`SessionFinalizer` 在停止、flush、写入屏障之后运行
 - **内置插件**：`short_segment`、`cross_stream_dedup`、`conversation_metrics`、`term_explainer`、`translator`、`brief_retriever`、`key_point_extractor`、`session_quality`、`webhook`、`knowledge_obsidian`（源插件，不进场景 allowlist、不挂转写 hook）。顺序由注册表定义，设置页由插件元数据生成；知识源单独成组，不进「基础插件」列表
 - **LLM prompt 归调用方**：会中用 LLM 的插件（目前 `term_explainer` / `translator`）自带 `prompts/<id>_*.txt`，与配置 schema、设置页标签同一所有权。宿主只注入 `LLMProvider`，不设中央 prompt 目录——加 LLM 插件仍是「实现 + `builtin.rs` 一行 + 自己的 prompt 文件」。`brief_retriever` / `key_point_extractor` 走本地规则，无 prompt。约定见 §8.5
