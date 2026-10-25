@@ -1050,27 +1050,7 @@ async fn voiceprint_status_api(
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    // 模型路径探测（与 tauri 一致：models/wespeaker）
-    let model_ok = {
-        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(base) = exe.parent() {
-                candidates.push(base.join("../../models/wespeaker/wespeaker_zh_cnceleb_resnet34.onnx"));
-                candidates.push(base.join("../../../models/wespeaker/wespeaker_zh_cnceleb_resnet34.onnx"));
-            }
-        }
-        candidates.push(std::path::PathBuf::from("models/wespeaker/wespeaker_zh_cnceleb_resnet34.onnx"));
-        candidates.push(std::path::PathBuf::from("../models/wespeaker/wespeaker_zh_cnceleb_resnet34.onnx"));
-        candidates.into_iter().any(|p| p.is_file())
-    };
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "model_available": model_ok,
-            "enrolled": talksage_pipeline::speaker::owner_enrolled(state.config.data_dir()),
-        })),
-    )
-        .into_response()
+    (StatusCode::OK, Json(state.service.voiceprint_status())).into_response()
 }
 
 /// 注册主人声音（headless 版：服务器本机麦克风录制）。
@@ -1085,61 +1065,13 @@ async fn voiceprint_enroll_api(
     let seconds: u32 = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
         .and_then(|v| v.get("seconds").and_then(|s| s.as_u64()))
-        .unwrap_or(6)
-        .max(3) as u32;
-    let model = {
-        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(base) = exe.parent() {
-                candidates.push(base.join("../../models/wespeaker/wespeaker_zh_cnceleb_resnet34.onnx"));
-                candidates.push(base.join("../../../models/wespeaker/wespeaker_zh_cnceleb_resnet34.onnx"));
-            }
-        }
-        candidates.push(std::path::PathBuf::from("models/wespeaker/wespeaker_zh_cnceleb_resnet34.onnx"));
-        candidates.push(std::path::PathBuf::from("../models/wespeaker/wespeaker_zh_cnceleb_resnet34.onnx"));
-        candidates.into_iter().find(|p| p.is_file())
-    };
-    let Some(model) = model else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "missing speaker model" }))).into_response();
-    };
-    let data_dir = state.config.data_dir().to_path_buf();
-    let gain_db = state.config.snapshot().audio.input_gain_db;
-    let auto_gain = state.config.snapshot().audio.auto_gain;
-    let result = tokio::task::spawn_blocking(move || {
-        let identifier = talksage_pipeline::speaker::SpeakerIdentifier::new(
-            &model,
-            None,
-            talksage_pipeline::speaker::DEFAULT_THRESHOLD,
-        )
-        .ok_or_else(|| "声纹模型加载失败".to_string())?;
-        let (mut hub, rx) = talksage_audio::AudioHub::new_with_gain(100, gain_db, auto_gain);
-        hub.start(None).map_err(|e| format!("启动麦克风失败: {e}"))?;
-        let mut audio: Vec<f32> = Vec::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds as u64);
-        while std::time::Instant::now() < deadline {
-            match rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok(c) => audio.extend_from_slice(&c),
-                Err(_) => {}
-            }
-        }
-        hub.stop();
-        let (emb, voiced_samples, windows) = identifier
-            .enrollment_profile(&audio)
-            .ok_or("有效人声不足或录音质量较差，请连续朗读并避免长时间停顿")?;
-        talksage_pipeline::speaker::save_owner_embedding(&data_dir, &emb)
-            .map_err(|e| format!("保存声纹失败: {e}"))?;
-        Ok::<(Vec<f32>, usize, usize), String>((emb, voiced_samples, windows))
-    })
-    .await
-    .unwrap_or_else(|e| Err(format!("任务失败: {e}")));
-    match result {
-        Ok((emb, voiced_samples, windows)) => (StatusCode::OK, Json(serde_json::json!({
-            "ok": true,
-            "dim": emb.len(),
-            "voiced_ms": voiced_samples * 1000 / 16000,
-            "windows": windows,
-        }))).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
+        .unwrap_or(6) as u32;
+    let listening = state.running.lock().unwrap().is_some();
+    let service = state.service.clone();
+    match tokio::task::spawn_blocking(move || service.enroll_voiceprint(seconds, listening)).await {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(Err(e)) => op_error_response(e),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": format!("任务失败: {e}") }))).into_response(),
     }
 }
 
@@ -1151,8 +1083,10 @@ async fn voiceprint_remove_api(
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let _ = talksage_pipeline::speaker::remove_owner_embedding(state.config.data_dir());
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+    match state.service.remove_voiceprint() {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(e) => op_error_response(e),
+    }
 }
 
 /// 提供录音文件（历史会话回放）：`GET /api/recordings/<文件名>`。

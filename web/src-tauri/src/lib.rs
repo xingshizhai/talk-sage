@@ -14,7 +14,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
-use talksage_audio::AudioHub;
 use talksage_config::ConfigManager;
 use talksage_core::{DomainEvent, StatusStage};
 use talksage_pipeline::chat::{ChatEmit, ChatService};
@@ -403,12 +402,7 @@ fn inject_text(text: String, author: Option<String>, state: tauri::State<'_, App
 /// 说话人声纹状态：模型是否可用、主人是否已注册。
 #[tauri::command]
 fn get_voiceprint_status(state: tauri::State<'_, AppState>) -> serde_json::Value {
-    let model_available = speaker_model_path().is_file();
-    let enrolled = talksage_pipeline::speaker::owner_enrolled(state.config.data_dir());
-    serde_json::json!({
-        "model_available": model_available,
-        "enrolled": enrolled,
-    })
+    state.service.voiceprint_status()
 }
 
 /// 注册主人声音：录制麦克风 `seconds` 秒 → 提取声纹 → 保存。
@@ -417,69 +411,18 @@ fn get_voiceprint_status(state: tauri::State<'_, AppState>) -> serde_json::Value
 /// 会冻结窗口（与 stop_listen 同类的"假死"）。
 #[tauri::command]
 async fn enroll_voice(seconds: u32, state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
-    // 正在监听时不允许注册（麦克风被占用）
-    if state.running.lock().map_err(|_| "pipeline 锁失败".to_string())?.is_some() {
-        return Err("请先停止监听再录制声音".into());
-    }
-    let model = speaker_model_path();
-    if !model.is_file() {
-        return Err(format!("缺少声纹模型: {}", model.display()));
-    }
-    let gain_db = state.config.snapshot().audio.input_gain_db;
-    let auto_gain = state.config.snapshot().audio.auto_gain;
-    let data_dir = state.config.data_dir().to_path_buf();
-    let seconds = seconds.max(3);
-    tauri::async_runtime::spawn_blocking(move || {
-        let identifier = talksage_pipeline::speaker::SpeakerIdentifier::new(
-            &model,
-            None,
-            talksage_pipeline::speaker::DEFAULT_THRESHOLD,
-        )
-        .ok_or("声纹模型加载失败")?;
-
-        let (mut hub, rx) = AudioHub::new_with_gain(100, gain_db, auto_gain);
-        hub.start(None).map_err(|e| format!("启动麦克风失败: {e}"))?;
-        log::info!("声纹注册：录制 {seconds} 秒…");
-        let mut audio: Vec<f32> = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(seconds as u64);
-        while Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(c) => audio.extend_from_slice(&c),
-                Err(_) => {}
-            }
-        }
-        hub.stop();
-
-        let (emb, voiced_samples, windows) = identifier.enrollment_profile(&audio).ok_or(
-            "有效人声不足或录音质量较差；请在安静环境连续朗读，避免长时间停顿",
-        )?;
-        talksage_pipeline::speaker::save_owner_embedding(&data_dir, &emb)
-            .map_err(|e| format!("保存声纹失败: {e}"))?;
-        log::info!("声纹注册完成: dim={} samples={}", emb.len(), audio.len());
-        Ok::<serde_json::Value, String>(serde_json::json!({
-            "ok": true,
-            "dim": emb.len(),
-            "voiced_ms": voiced_samples * 1000 / 16000,
-            "windows": windows,
-        }))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    let listening = state.running.lock().map_err(|_| "pipeline 锁失败".to_string())?.is_some();
+    let service = state.service.clone();
+    tauri::async_runtime::spawn_blocking(move || service.enroll_voiceprint(seconds, listening))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 /// 删除已注册的主人声纹。
 #[tauri::command]
 fn remove_voiceprint(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    talksage_pipeline::speaker::remove_owner_embedding(state.config.data_dir())
-        .map_err(|e| format!("删除声纹失败: {e}"))
-}
-
-/// 声纹模型路径（models/wespeaker/wespeaker_zh_cnceleb_resnet34.onnx）。
-fn speaker_model_path() -> PathBuf {
-    TalkSageService::resolve_models_dir()
-        .unwrap_or_else(|| PathBuf::from("models"))
-        .join("wespeaker")
-        .join("wespeaker_zh_cnceleb_resnet34.onnx")
+    state.service.remove_voiceprint().map_err(|e| e.to_string())
 }
 
 /// 会话列表（历史）。
