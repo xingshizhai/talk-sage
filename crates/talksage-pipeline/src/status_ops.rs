@@ -62,6 +62,30 @@ impl TalkSageService {
             .unwrap_or_else(|| serde_json::json!({}))
     }
 
+    /// 没有监听时当场讲解一个知识点：直接问 LLM，并把结果作为一条 `Term` 事件交给 `emit`，
+    /// 让界面和监听中看到同一种事件。监听中的讲解走会话事件通道（顺带入库），由载体
+    /// 在持有会话锁时调用 `RunningListen::explain_term`，不经过这里。
+    pub fn explain_term_standalone(
+        &self,
+        term: &str,
+        emit: impl FnOnce(talksage_core::DomainEvent),
+    ) -> Result<String, OpError> {
+        let llm = Self::build_llm(self.config())
+            .ok_or_else(|| OpError::NotConfigured("LLM 未配置（请在设置→LLM 填写 API Key）".into()))?;
+        let content = talksage_plugins::term_explainer::lookup_term(llm.as_ref(), term, "")
+            .map_err(|e| OpError::Internal(e.to_string()))?;
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        emit(talksage_core::DomainEvent::Term {
+            result_id: format!("term-manual-{millis}"),
+            status: talksage_core::ResultStatus::Final,
+            content: content.clone(),
+        });
+        Ok(content)
+    }
+
     /// 验证 LLM 连接（设置页「检查」按钮）。
     ///
     /// 各参数是表单里尚未保存的覆盖值；留空或是掩码时回落到配置里已保存的值。
@@ -164,5 +188,15 @@ mod tests {
         let err = block_on(svc.test_aliyun_asr(Some("id-only"), Some(""), None)).unwrap_err();
         assert!(matches!(err, OpError::Invalid(_)));
         assert!(err.to_string().contains("AccessKey"));
+    }
+
+    #[test]
+    fn standalone_term_explanation_without_llm_is_not_configured_and_emits_nothing() {
+        let mut emitted = false;
+        let err = service(Config::default())
+            .explain_term_standalone("WebRTC", |_| emitted = true)
+            .unwrap_err();
+        assert!(matches!(err, OpError::NotConfigured(_)));
+        assert!(!emitted);
     }
 }

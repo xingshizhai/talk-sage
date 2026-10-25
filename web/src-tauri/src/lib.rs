@@ -364,22 +364,12 @@ fn explain_term(term: String, app: tauri::AppHandle, state: tauri::State<'_, App
             return running.explain_term(&term).map_err(|e| e.to_string());
         }
     }
-    let llm = TalkSageService::build_llm(&state.config)
-        .ok_or_else(|| "LLM 未配置（请在设置→LLM 填写 API Key）".to_string())?;
-    let content = talksage_plugins::term_explainer::lookup_term(llm.as_ref(), &term, "")
-        .map_err(|e| e.to_string())?;
-    let _ = app.emit(
-        "talksage://event",
-        DomainEvent::Term {
-            result_id: format!(
-                "term-manual-{}",
-                SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
-            ),
-            status: talksage_core::ResultStatus::Final,
-            content: content.clone(),
-        },
-    );
-    Ok(content)
+    state
+        .service
+        .explain_term_standalone(&term, |ev| {
+            let _ = app.emit("talksage://event", ev);
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// 实时调节噪音电平阈值（0 = 关闭；无需停止监听，下一音频块即生效）。

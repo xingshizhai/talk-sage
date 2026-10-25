@@ -511,25 +511,17 @@ async fn explain_term_api(
         guard.and_then(|g| g.as_ref().map(|r| r.explain_term(&body.term)))
     };
     let result = match running_result {
-        Some(r) => r,
-        None => match TalkSageService::build_llm(&state.config) {
-            Some(llm) => talksage_plugins::term_explainer::lookup_term(llm.as_ref(), &body.term, "")
-                .inspect(|content| {
-                    let _ = state.events.send(DomainEvent::Term {
-                        result_id: format!("term-manual-{}", std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis())
-                            .unwrap_or(0)),
-                        status: talksage_core::ResultStatus::Final,
-                        content: content.clone(),
-                    });
-                }),
-            None => Err(anyhow!("LLM 未配置（请在设置→LLM 填写 API Key）")),
-        },
+        Some(r) => r.map_err(|e| e.to_string()),
+        None => state
+            .service
+            .explain_term_standalone(&body.term, |ev| {
+                let _ = state.events.send(ev);
+            })
+            .map_err(|e| e.to_string()),
     };
     match result {
         Ok(content) => (StatusCode::OK, Json(serde_json::json!({ "content": content }))).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
     }
 }
 
