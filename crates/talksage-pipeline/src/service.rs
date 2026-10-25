@@ -268,6 +268,8 @@ pub struct TalkSageService {
     sessions: Option<Arc<SessionStore>>,
     engines: Arc<EnginePool>,
     knowledge: Arc<crate::knowledge::KnowledgeHub>,
+    /// 进行中的模型下载（模型 id → 取消标志），见 `model_ops`。
+    pub(crate) downloads: Arc<crate::model_ops::DownloadRegistry>,
 }
 
 /// 会话级术语去重：同一个术语只放行第一条。
@@ -340,6 +342,7 @@ impl TalkSageService {
             sessions,
             engines,
             knowledge,
+            downloads: Arc::default(),
         }
     }
 

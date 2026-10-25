@@ -18,8 +18,10 @@ pub enum OpError {
     NotConfigured(String),
     /// 请求参数不合法（未知模板）。
     Invalid(String),
-    /// 引用的会话不存在。
+    /// 引用的会话或进行中的任务不存在。
     NotFound(String),
+    /// 与当前状态冲突（正在监听、已在下载）。
+    Conflict(String),
     /// 生成或落库失败。
     Internal(String),
 }
@@ -27,7 +29,7 @@ pub enum OpError {
 impl fmt::Display for OpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            OpError::NotConfigured(m) | OpError::Invalid(m) | OpError::NotFound(m) | OpError::Internal(m) => f.write_str(m),
+            OpError::NotConfigured(m) | OpError::Invalid(m) | OpError::NotFound(m) | OpError::Conflict(m) | OpError::Internal(m) => f.write_str(m),
         }
     }
 }

@@ -22,6 +22,7 @@ use talksage_core::{AudioClock, DomainEvent, StatusStage, TranscriptSegment};
 pub mod chat;
 pub mod finalize;
 pub mod knowledge;
+mod model_ops;
 mod endpoint;
 mod input_scheduler;
 pub mod offline;
@@ -40,6 +41,7 @@ mod statistics;
 
 pub use runtime::SessionRuntime;
 pub use service::{ClientCapture, RecoveryReport, RunningListen, StartListen, TalkSageService};
+pub use model_ops::{ModelDownload, ModelDownloadJob, ProgressSink};
 pub use session_ops::{OpError, SaveConfigError};
 pub use knowledge::KnowledgeHub;
 

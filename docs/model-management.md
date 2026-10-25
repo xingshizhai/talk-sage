@@ -4,7 +4,7 @@
 
 ## 定位
 
-程序内「模型管理」是最终用户安装、续传、校验和删除模型的唯一推荐入口。`scripts/download_models.py` 只用于开发、CI、离线预置和旧基准模型准备。桌面端与 headless Server 都调用 `talksage-asr::models` 的同一套下载、校验和安装实现，传输层只负责注册取消标志和转发进度事件。
+程序内「模型管理」是最终用户安装、续传、校验和删除模型的唯一推荐入口。`scripts/download_models.py` 只用于开发、CI、离线预置和旧基准模型准备。桌面端与 headless Server 都调用 `talksage-asr::models` 的同一套下载、校验和安装实现，下载注册表（模型 id → 取消标志）和校验归 `TalkSageService`（`crates/talksage-pipeline/src/model_ops.rs`）：`start_model_download` 校验并登记，返回一个下载任务，载体在阻塞线程上执行它，并把 `ModelProgress` 事件发往各自的出口（Tauri 事件 / WS 广播）。正在监听时拒绝下载和删除（HTTP 409）；同一模型重复下载同样返回 409。Tauri 对引擎模型会等待下载结束并把失败带回前端，对标点模型和 HTTP 则立即返回、结果走事件。
 
 ## 模型目录
 

@@ -23,7 +23,7 @@ use tokio::sync::broadcast;
 use talksage_asr::{EngineKind, EnginePool};
 use talksage_config::ConfigManager;
 use talksage_core::DomainEvent;
-use talksage_pipeline::{OpError, RunningListen, SaveConfigError, StartListen, TalkSageService};
+use talksage_pipeline::{ModelDownload, OpError, ProgressSink, RunningListen, SaveConfigError, StartListen, TalkSageService};
 use talksage_session::SessionStore;
 
 /// 共享服务状态。
@@ -35,8 +35,6 @@ pub struct ServerState {
     pub events: broadcast::Sender<DomainEvent>,
     /// 当前监听。
     pub running: Arc<Mutex<Option<RunningListen>>>,
-    /// 进行中的模型下载（引擎 id → 取消标志）。
-    pub downloads: Arc<Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>>,
     /// 可选鉴权 token（空 = 不鉴权）。
     pub token: String,
     /// 共享用例入口（装配 / 落库 / 引擎池）。
@@ -66,7 +64,6 @@ pub async fn run(host: &str, port: u16, token: &str, web_dist: &PathBuf) -> Resu
         sessions,
         events: tx,
         running: Arc::new(Mutex::new(None)),
-        downloads: Arc::new(Mutex::new(std::collections::HashMap::new())),
         token: token.to_string(),
         service,
     };
@@ -300,34 +297,7 @@ async fn asr_models_api(State(state): State<ServerState>, headers: axum::http::H
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let root = resolve_models_dir();
-    let mut models: Vec<_> = EngineKind::ALL.iter().map(|&kind| {
-        let p = kind.profile();
-        serde_json::json!({
-            "id": kind.display_name(), "label": p.label, "languages": p.languages,
-            "streaming": p.streaming, "speed": p.speed, "description": p.description,
-            "selectable": p.selectable, "cost": p.cost,
-            "installed": root.as_ref().is_some_and(|r| kind.is_available(r)),
-            "size_mb": root.as_ref().map(|r| talksage_asr::models::installed_size_mb(kind, r)).unwrap_or(0),
-            "download_size_mb": talksage_asr::models::download_size_mb(kind),
-            "downloading": root.as_ref().is_some_and(|r| talksage_asr::models::is_downloading(kind, r)),
-        })
-    }).collect();
-    models.push(serde_json::json!({
-        "id": "punct",
-        "label": "标点恢复模型",
-        "languages": ["zh", "en"],
-        "streaming": true,
-        "speed": "fast",
-        "description": "CT-Transformer 中英文标点预测，用于流式引擎语义分句",
-        "selectable": false,
-        "cost": "本地推理（仅电费）",
-        "installed": root.as_ref().is_some_and(|r| talksage_asr::is_punct_model_installed(r)),
-        "size_mb": 0,
-        "download_size_mb": talksage_asr::punct_download_size_mb(),
-        "downloading": false,
-    }));
-    Json(models).into_response()
+    Json(state.service.list_models()).into_response()
 }
 
 /// 下载/安装 ASR 引擎（后台线程；进度经 WS 广播 ModelProgress）。
@@ -339,121 +309,23 @@ async fn download_model_api(
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let proxy = state.config.snapshot().network.proxy_url().map(str::to_string);
-    // punct 模型独立处理，不走 EngineKind 查表
-    if engine == "punct" {
-        let Some(root) = resolve_models_dir() else {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "未找到 models/ 目录" }))).into_response();
-        };
-        if talksage_asr::is_punct_model_installed(&root) {
-            return (StatusCode::OK, Json(serde_json::json!({ "ok": true, "already_installed": true }))).into_response();
-        }
-        let punct_id = "punct".to_string();
-        let cancel_flag = {
-            let mut dl = state.downloads.lock().unwrap();
-            if dl.contains_key(&punct_id) {
-                return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "该模型已在下载中" }))).into_response();
-            }
-            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            dl.insert(punct_id.clone(), flag.clone());
-            flag
-        };
-        let downloads = state.downloads.clone();
-        let events = state.events.clone();
-        log::info!("服务端模型下载任务已提交: engine=punct root={}", root.display());
-        tokio::task::spawn_blocking(move || {
-            let emit_events = events.clone();
-            let emit = move |stage: &str, percent: u32, message: &str| {
-                let _ = emit_events.send(DomainEvent::ModelProgress {
-                    engine: "punct".into(),
-                    stage: stage.into(),
-                    percent,
-                    message: message.into(),
-                });
-            };
-            emit("downloading", 0, "开始下载…");
-            let result = talksage_asr::download_punct_model(&root, cancel_flag, None, proxy.as_deref());
-            match result {
-                Ok(()) => { log::info!("服务端模型下载任务完成: engine=punct"); emit("done", 100, "安装完成") },
-                Err(e) if e.downcast_ref::<talksage_asr::models::DownloadCancelled>().is_some() => { log::info!("服务端模型下载任务取消: engine=punct"); emit("cancelled", 0, "已取消") },
-                Err(e) => { log::error!("服务端模型下载任务失败: engine=punct error={e}"); emit("error", 0, &e.to_string()) },
-            }
-            if let Ok(mut dl) = downloads.lock() {
-                dl.remove("punct");
-            }
-        });
-        return (StatusCode::ACCEPTED, Json(serde_json::json!({ "ok": true }))).into_response();
-    }
-    let kind = match EngineKind::from_name(&engine) {
-        Some(k) => k,
-        None => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("未知引擎: {engine}") }))).into_response(),
-    };
-    if !kind.is_product_model() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("旧模型 `{engine}` 已从产品模型管理移除") }))).into_response();
-    }
-    if state.running.lock().unwrap().is_some() {
-        return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "请先停止监听再安装模型" }))).into_response();
-    }
-    let Some(root) = resolve_models_dir() else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "未找到 models/ 目录" }))).into_response();
-    };
-    let engine_id = kind.display_name().to_string();
+    let listening = state.running.lock().unwrap().is_some();
     let events = state.events.clone();
-    // 注册取消标志（同一引擎已在下载则拒绝）
-    let cancel_flag = {
-        let mut dl = state.downloads.lock().unwrap();
-        if dl.contains_key(&engine_id) {
-            return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "该模型已在下载中" }))).into_response();
-        }
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        dl.insert(engine_id.clone(), flag.clone());
-        flag
-    };
-    let downloads = state.downloads.clone();
-    log::info!("服务端模型下载任务已提交: engine={} root={}", engine_id, root.display());
-    tokio::task::spawn_blocking(move || {
-        let emit_events = events.clone();
-        let emit_engine = engine_id.clone();
-        let emit = move |stage: &str, percent: u32, message: &str| {
-            let _ = emit_events.send(DomainEvent::ModelProgress {
-                engine: emit_engine.clone(),
-                stage: stage.into(),
-                percent,
-                message: message.into(),
-            });
-        };
-        emit("downloading", 0, "开始下载…");
-        // 进度闭包自持发送器克隆，避免借用 emit
-        let progress_events = events.clone();
-        let progress_engine = engine_id.clone();
-        let fallback_bytes = talksage_asr::models::download_size_mb(kind) * 1024 * 1024;
-        let progress = move |received: u64, total: u64| {
-            let effective_total = if total > 0 { total } else { fallback_bytes };
-            let percent = if effective_total > 0 {
-                ((received as f64 / effective_total as f64) * 100.0).min(99.0) as u32
-            } else { 0 };
-            let _ = progress_events.send(DomainEvent::ModelProgress {
-                engine: progress_engine.clone(),
-                stage: "downloading".into(),
-                percent,
-                message: String::new(),
-            });
-        };
-        let result = talksage_asr::models::download_engine(kind, &root, Some(&progress), Some(cancel_flag.as_ref()), proxy.as_deref());
-        match result {
-            Ok(()) => { log::info!("服务端模型下载任务完成: engine={engine_id}"); emit("done", 100, "安装完成") },
-            Err(e) if e.downcast_ref::<talksage_asr::models::DownloadCancelled>().is_some() => {
-                log::info!("服务端模型下载任务取消: engine={engine_id}");
-                emit("cancelled", 0, "已取消");
-            }
-            Err(e) => { log::error!("服务端模型下载任务失败: engine={engine_id} error={e}"); emit("error", 0, &e.to_string()) },
-        }
-        // 下载结束（成功/失败/取消）移除注册
-        if let Ok(mut dl) = downloads.lock() {
-            dl.remove(&engine_id);
-        }
+    let sink: ProgressSink = std::sync::Arc::new(move |ev| {
+        let _ = events.send(ev);
     });
-    (StatusCode::ACCEPTED, Json(serde_json::json!({ "ok": true }))).into_response()
+    match state.service.start_model_download(&engine, listening, sink) {
+        Ok(ModelDownload::AlreadyInstalled) => {
+            (StatusCode::OK, Json(serde_json::json!({ "ok": true, "already_installed": true }))).into_response()
+        }
+        Ok(ModelDownload::Started(job)) => {
+            tokio::task::spawn_blocking(move || {
+                let _ = job.run();
+            });
+            (StatusCode::ACCEPTED, Json(serde_json::json!({ "ok": true }))).into_response()
+        }
+        Err(e) => op_error_response(e),
+    }
 }
 
 /// 取消正在进行的模型下载。
@@ -465,14 +337,9 @@ async fn cancel_model_download_api(
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let dl = state.downloads.lock().unwrap();
-    match dl.get(&engine) {
-        Some(flag) => {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            log::info!("服务端模型下载收到取消请求: engine={engine}");
-            (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
-        }
-        None => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "该模型没有正在进行的下载" }))).into_response(),
+    match state.service.cancel_model_download(&engine) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(e) => op_error_response(e),
     }
 }
 
@@ -485,32 +352,10 @@ async fn remove_model_api(
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    // punct 模型独立处理
-    if engine == "punct" {
-        let Some(root) = resolve_models_dir() else {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "未找到 models/ 目录" }))).into_response();
-        };
-        return match talksage_asr::remove_punct_model(&root) {
-            Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
-        };
-    }
-    let kind = match EngineKind::from_name(&engine) {
-        Some(k) => k,
-        None => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("未知引擎: {engine}") }))).into_response(),
-    };
-    if !kind.is_product_model() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("旧模型 `{engine}` 已从产品模型管理移除") }))).into_response();
-    }
-    if state.running.lock().unwrap().is_some() {
-        return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": "请先停止监听再删除模型" }))).into_response();
-    }
-    let Some(root) = resolve_models_dir() else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "未找到 models/ 目录" }))).into_response();
-    };
-    match talksage_asr::models::remove_engine(kind, &root) {
+    let listening = state.running.lock().unwrap().is_some();
+    match state.service.remove_model(&engine, listening) {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => op_error_response(e),
     }
 }
 
@@ -539,6 +384,7 @@ fn op_error_response(e: OpError) -> axum::response::Response {
     let status = match &e {
         OpError::NotConfigured(_) | OpError::Invalid(_) => StatusCode::BAD_REQUEST,
         OpError::NotFound(_) => StatusCode::NOT_FOUND,
+        OpError::Conflict(_) => StatusCode::CONFLICT,
         OpError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()

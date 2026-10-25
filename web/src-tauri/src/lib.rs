@@ -18,8 +18,8 @@ use talksage_audio::AudioHub;
 use talksage_config::ConfigManager;
 use talksage_core::{DomainEvent, StatusStage};
 use talksage_pipeline::chat::{ChatEmit, ChatService};
-use talksage_pipeline::{AudioInput, ClientCapture, RunningListen, StartListen, TalkSageService};
-use talksage_asr::{EngineKind, EnginePool};
+use talksage_pipeline::{AudioInput, ClientCapture, ModelDownload, ProgressSink, RunningListen, StartListen, TalkSageService};
+use talksage_asr::EnginePool;
 use talksage_session::SessionStore;
 
 mod updater;
@@ -34,8 +34,6 @@ pub struct AppState {
     service: TalkSageService,
     /// 当前监听（None = 未监听）。Arc 便于移入 spawn_blocking 闭包。
     running: Arc<Mutex<Option<RunningListen>>>,
-    /// 进行中的模型下载（引擎 id → 取消标志）。下载开始注册、结束/取消移除。
-    downloads: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
     /// 文件导入取消标志（None = 未在导入中）。
     import_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// AI 助手（多轮对话 + 流式生成）。
@@ -102,43 +100,8 @@ fn allow_recording_assets(app: &tauri::AppHandle, config: &ConfigManager) -> Res
 
 /// ASR 模型目录：包含未安装模型，前端据此禁用选项并展示速度取舍。
 #[tauri::command]
-fn list_asr_models() -> Vec<serde_json::Value> {
-    let root = TalkSageService::resolve_models_dir();
-    let mut models: Vec<serde_json::Value> = EngineKind::ALL
-        .iter()
-        .map(|&kind| {
-            let p = kind.profile();
-            serde_json::json!({
-                "id": kind.display_name(),
-                "label": p.label,
-                "languages": p.languages,
-                "streaming": p.streaming,
-                "speed": p.speed,
-                "description": p.description,
-                "selectable": p.selectable,
-                "cost": p.cost,
-                "installed": root.as_ref().is_some_and(|r| kind.is_available(r)),
-                "size_mb": root.as_ref().map(|r| talksage_asr::models::installed_size_mb(kind, r)).unwrap_or(0),
-                "download_size_mb": talksage_asr::models::download_size_mb(kind),
-                "downloading": root.as_ref().is_some_and(|r| talksage_asr::models::is_downloading(kind, r)),
-            })
-        })
-        .collect();
-    models.push(serde_json::json!({
-        "id": "punct",
-        "label": "标点恢复模型",
-        "languages": ["zh", "en"],
-        "streaming": true,
-        "speed": "fast",
-        "description": "CT-Transformer 中英文标点预测，用于流式引擎语义分句",
-        "selectable": false,
-        "cost": "本地推理（仅电费）",
-        "installed": root.as_ref().is_some_and(|r| talksage_asr::is_punct_model_installed(r)),
-        "size_mb": 0,
-        "download_size_mb": talksage_asr::punct_download_size_mb(),
-        "downloading": false,
-    }));
-    models
+fn list_asr_models(state: tauri::State<'_, AppState>) -> Vec<serde_json::Value> {
+    state.service.list_models()
 }
 
 /// 下载/安装 ASR 引擎（后台线程；进度经 `talksage://event` 推送 ModelProgress）。
@@ -149,180 +112,41 @@ async fn download_model(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    let proxy = state.config.snapshot().network.proxy_url().map(str::to_string);
-    log::info!("download_model: engine={engine} proxy={:?}", proxy.as_deref().unwrap_or("(直连)"));
-    // punct 模型独立处理，不走 EngineKind 查表
-    if engine == "punct" {
-        let Some(root) = TalkSageService::resolve_models_dir() else {
-            return Err("未找到 models/ 目录（可设 TALKSAGE_MODELS_DIR）".into());
-        };
-        if talksage_asr::is_punct_model_installed(&root) {
-            return Ok(());
+    let listening = state.running.lock().map_err(|_| "pipeline 锁失败".to_string())?.is_some();
+    let sink: ProgressSink = Arc::new(move |ev| {
+        let _ = app.emit("talksage://event", ev);
+    });
+    match state
+        .service
+        .start_model_download(&engine, listening, sink)
+        .map_err(|e| e.to_string())?
+    {
+        ModelDownload::AlreadyInstalled => Ok(()),
+        // 标点模型很小：后台跑，命令立刻返回，进度和结果走事件。
+        ModelDownload::Started(job) if job.engine() == "punct" => {
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = job.run();
+            });
+            Ok(())
         }
-        let punct_id = "punct".to_string();
-        let cancel_flag = {
-            let mut dl = state.downloads.lock().map_err(|_| "下载注册表锁失败".to_string())?;
-            if dl.contains_key(&punct_id) {
-                return Err("该模型已在下载中".into());
-            }
-            let flag = Arc::new(AtomicBool::new(false));
-            dl.insert(punct_id.clone(), flag.clone());
-            flag
-        };
-        let app = app.clone();
-        let downloads = state.downloads.clone();
-        log::info!("桌面模型下载任务已提交: engine=punct root={}", root.display());
-        tauri::async_runtime::spawn_blocking(move || {
-            let emit_app = app.clone();
-            let emit = move |stage: &str, percent: u32, message: &str| {
-                let _ = emit_app.emit(
-                    "talksage://event",
-                    DomainEvent::ModelProgress {
-                        engine: "punct".into(),
-                        stage: stage.into(),
-                        percent,
-                        message: message.into(),
-                    },
-                );
-            };
-            emit("downloading", 0, "开始下载…");
-            let result = talksage_asr::download_punct_model(&root, cancel_flag, None, proxy.as_deref());
-            match result {
-                Ok(()) => { log::info!("桌面模型下载任务完成: engine=punct"); emit("done", 100, "安装完成") },
-                Err(e) if e.downcast_ref::<talksage_asr::models::DownloadCancelled>().is_some() => { log::info!("桌面模型下载任务取消: engine=punct"); emit("cancelled", 0, "已取消") },
-                Err(e) => { log::error!("桌面模型下载任务失败: engine=punct error={e}"); emit("error", 0, &e.to_string()) },
-            }
-            if let Ok(mut registry) = downloads.lock() {
-                registry.remove("punct");
-            }
-        });
-        return Ok(());
+        // 引擎模型：等下载结束，失败时把错误带回前端。
+        ModelDownload::Started(job) => tauri::async_runtime::spawn_blocking(move || job.run())
+            .await
+            .map_err(|e| e.to_string())?,
     }
-    let kind = EngineKind::from_name(&engine).ok_or_else(|| format!("未知引擎: {engine}"))?;
-    if !kind.is_product_model() {
-        return Err(format!("旧模型 `{engine}` 已从产品模型管理移除"));
-    }
-    if state.running.lock().map_err(|_| "pipeline 锁失败".to_string())?.is_some() {
-        return Err("请先停止监听再安装模型".into());
-    }
-    let Some(root) = TalkSageService::resolve_models_dir() else {
-        return Err("未找到 models/ 目录（可设 TALKSAGE_MODELS_DIR）".into());
-    };
-    let engine_id = kind.display_name().to_string();
-    // 注册取消标志：同一引擎已在下载则拒绝重复启动
-    let cancel_flag = {
-        let mut dl = state.downloads.lock().map_err(|_| "下载注册表锁失败".to_string())?;
-        if dl.contains_key(&engine_id) {
-            return Err("该模型已在下载中".into());
-        }
-        let flag = Arc::new(AtomicBool::new(false));
-        dl.insert(engine_id.clone(), flag.clone());
-        flag
-    };
-    let app = app.clone();
-    // 外层（注册表清理）单独持有一份 engine_id
-    let cleanup_engine = engine_id.clone();
-    log::info!("桌面模型下载任务已提交: engine={} root={}", engine_id, root.display());
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let emit_app = app.clone();
-        let emit_engine = engine_id.clone();
-        let emit = move |stage: &str, percent: u32, message: &str| {
-            let _ = emit_app.emit(
-                "talksage://event",
-                DomainEvent::ModelProgress {
-                    engine: emit_engine.clone(),
-                    stage: stage.into(),
-                    percent,
-                    message: message.into(),
-                },
-            );
-        };
-        emit("downloading", 0, "开始下载…");
-        // 进度闭包自持 AppHandle 克隆，避免借用 emit
-        let progress_app = app.clone();
-        let progress_engine = engine_id.clone();
-        // CDN 不一定返回 Content-Length；用已知预估大小兜底，避免进度条永远停在 0%
-        let fallback_bytes = talksage_asr::models::download_size_mb(kind) * 1024 * 1024;
-        let progress = move |received: u64, total: u64| {
-            let effective_total = if total > 0 { total } else { fallback_bytes };
-            let percent = if effective_total > 0 {
-                ((received as f64 / effective_total as f64) * 100.0).min(99.0) as u32
-            } else { 0 };
-            let _ = progress_app.emit(
-                "talksage://event",
-                DomainEvent::ModelProgress {
-                    engine: progress_engine.clone(),
-                    stage: "downloading".into(),
-                    percent,
-                    message: String::new(),
-                },
-            );
-        };
-        let result = talksage_asr::models::download_engine(kind, &root, Some(&progress), Some(&cancel_flag), proxy.as_deref());
-        match result {
-            Ok(()) => {
-                log::info!("桌面模型下载任务完成: engine={engine_id}");
-                emit("done", 100, "安装完成");
-                Ok(())
-            }
-            Err(e) => {
-                // 用户主动取消：发"已取消"而非"失败"
-                if e.downcast_ref::<talksage_asr::models::DownloadCancelled>().is_some() {
-                    log::info!("桌面模型下载任务取消: engine={engine_id}");
-                    emit("cancelled", 0, "已取消");
-                    Ok(())
-                } else {
-                    log::error!("桌面模型下载任务失败: engine={engine_id} error={e}");
-                    emit("error", 0, &e.to_string());
-                    Err(e.to_string())
-                }
-            }
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    // 无论成功/失败/取消，下载结束都要从注册表移除
-    if let Ok(mut dl) = state.downloads.lock() {
-        dl.remove(&cleanup_engine);
-    }
-    result
 }
 
 /// 取消正在进行的模型下载（置位取消标志；下载线程会尽快停止并清理临时文件）。
 #[tauri::command]
 fn cancel_model_download(engine: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let dl = state.downloads.lock().map_err(|_| "下载注册表锁失败".to_string())?;
-    match dl.get(&engine) {
-        Some(flag) => {
-            flag.store(true, Ordering::Relaxed);
-            log::info!("桌面模型下载收到取消请求: engine={engine}");
-            Ok(())
-        }
-        None => Err("该模型没有正在进行的下载".into()),
-    }
+    state.service.cancel_model_download(&engine).map_err(|e| e.to_string())
 }
 
 /// 删除 ASR 引擎模型目录。
 #[tauri::command]
 fn remove_model(engine: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    // punct 模型独立处理
-    if engine == "punct" {
-        let Some(root) = TalkSageService::resolve_models_dir() else {
-            return Err("未找到 models/ 目录".into());
-        };
-        return talksage_asr::remove_punct_model(&root).map_err(|e| format!("删除失败: {e}"));
-    }
-    let kind = EngineKind::from_name(&engine).ok_or_else(|| format!("未知引擎: {engine}"))?;
-    if !kind.is_product_model() {
-        return Err(format!("旧模型 `{engine}` 已从产品模型管理移除"));
-    }
-    if state.running.lock().map_err(|_| "pipeline 锁失败".to_string())?.is_some() {
-        return Err("请先停止监听再删除模型".into());
-    }
-    let Some(root) = TalkSageService::resolve_models_dir() else {
-        return Err("未找到 models/ 目录".into());
-    };
-    talksage_asr::models::remove_engine(kind, &root).map_err(|e| format!("删除失败: {e}"))
+    let listening = state.running.lock().map_err(|_| "pipeline 锁失败".to_string())?.is_some();
+    state.service.remove_model(&engine, listening).map_err(|e| e.to_string())
 }
 
 /// 保存配置（前端设置面板提交，写入 talksage.toml）。
@@ -1132,7 +956,6 @@ pub fn run() {
             service,
             chat,
             running: Arc::new(Mutex::new(None)),
-            downloads: Arc::new(Mutex::new(std::collections::HashMap::new())),
             import_cancel: Arc::new(Mutex::new(None)),
         })
         .invoke_handler(tauri::generate_handler![
