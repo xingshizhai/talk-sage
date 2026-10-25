@@ -135,7 +135,7 @@ talksage/
 │   ├── talksage-session/      # SQLite + Markdown 导出 + 录音索引 + 质量评估
 │   ├── talksage-llm/          # OpenAI 兼容 Provider（complete，15s 超时）
 │   ├── talksage-knowledge/    # 知识源切块 + 词法检索底盘（一期 Obsidian）
-│   ├── talksage-config/       # 分层配置 + 场景模式
+│   ├── talksage-config/       # 配置数据模型（lib.rs）+ paths / scene / manager / secrets / updates
 │   ├── talksage-logging/      # 文件日志
 │   └── talksage-server/       # axum 适配器：REST + WS + OpenAI 转写 API
 ├── web/                       # React SPA
@@ -367,6 +367,8 @@ enum DomainEvent {
 ---
 
 ## 13. 配置管理（talksage-config）
+
+源码按职责分模块，公开 API 都从 crate 根导出：`lib.rs` 是配置数据模型（`Config` 及各段）；`paths` 数据/配置/会话目录；`scene` 场景模式、参数和预设；`manager` `ConfigManager`、分层合并和环境变量覆盖；`secrets` 密钥打码与 `ui_config_json`；`updates` `apply_updates`。
 
 分层合并（简化版 DSH patch 思想）：**内置默认 → 用户 `talksage.toml` → 环境变量 → CLI 参数**。桌面设置页与 CLI `talksage config get/set` 共用 `apply_updates`；CLI 出口密钥打码（与 headless 相同）。`talksage config path` 打印配置文件与数据/日志目录。配置域：
 
