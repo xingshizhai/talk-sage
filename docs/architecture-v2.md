@@ -263,6 +263,7 @@ flowchart LR
 - Markdown 导出（增量追加，不再全量重写）
 - 历史检索：SQL LIKE + 可选全文索引（预留）
 - 兼容迁移：启动时以幂等 `ALTER TABLE` 补齐新增列；旧 segment 没有结构化归属时，根据历史 label 推断角色并把来源标为 unknown
+- 源码分模块，公开 API 从 crate 根导出：`lib.rs` 是 `SessionStore`（SQLite 读写与迁移）；`records` 数据结构和 `SessionMeta`；`export` Markdown / 纯文本导出；`webhook` 会议结束 payload；`duplicates` 疑似重复段检测
 
 ### 8.5 LLM 域（talksage-llm）
 
