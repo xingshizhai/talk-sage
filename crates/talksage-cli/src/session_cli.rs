@@ -366,58 +366,36 @@ fn cmd_export(
     )
 }
 
+/// 会话用例（纪要等）走共享服务；CLI 只负责装配存储和打印。
+fn open_service() -> Result<TalkSageService, String> {
+    let store = open_store()?;
+    let mgr = talksage_config::ConfigManager::load(None, None)
+        .map(std::sync::Arc::new)
+        .map_err(|e| format!("配置加载失败: {e}"))?;
+    Ok(TalkSageService::new(
+        mgr,
+        Some(std::sync::Arc::new(store)),
+        talksage_asr::EnginePool::new(),
+    ))
+}
+
 fn cmd_notes(id: i64, template_id: &str, json: bool) -> ExitCode {
-    let store = match open_store() {
-        Ok(s) => s,
-        Err(e) => return fail(json, e),
-    };
-    let detail = match store.get_session(id) {
-        Ok(d) => d,
-        Err(e) => return fail(json, format!("读取会话 #{id} 失败: {e}")),
-    };
-    let Some(template) = talksage_notes::get_template(template_id) else {
+    if talksage_notes::get_template(template_id).is_none() {
         let known = talksage_notes::builtin_templates()
             .into_iter()
             .map(|t| format!("{}（{}）", t.id, t.name))
             .collect::<Vec<_>>()
             .join("、");
         return fail(json, format!("未知模板: {template_id}。可选：{known}"));
-    };
-    let mgr = match talksage_config::ConfigManager::load(None, None) {
-        Ok(m) => std::sync::Arc::new(m),
-        Err(e) => return fail(json, format!("配置加载失败: {e}")),
-    };
-    let Some(llm) = TalkSageService::build_llm(&mgr) else {
-        return fail(
-            json,
-            "未配置 LLM（请设置 llm.providers.<provider>.api_key）".into(),
-        );
-    };
-    let hub = talksage_pipeline::KnowledgeHub::new(mgr.clone());
-    let knowledge = {
-        let q = talksage_notes::build_knowledge_query(
-            detail.title.as_deref(),
-            None,
-            &detail.key_points,
-            &detail.segments,
-        );
-        hub.block_for_query(&q, 8)
-    };
-    let gen = talksage_notes::NotesGenerator::new(llm);
-    let notes = match gen.generate(
-        &detail.segments,
-        &detail.terms,
-        &detail.translations,
-        &detail.key_points,
-        &template,
-        &knowledge,
-    ) {
-        Ok(n) => n,
-        Err(e) => return fail(json, format!("纪要生成失败: {e}")),
-    };
-    if let Err(e) = store.set_notes(id, &notes) {
-        return fail(json, format!("保存纪要失败: {e}"));
     }
+    let service = match open_service() {
+        Ok(s) => s,
+        Err(e) => return fail(json, e),
+    };
+    let notes = match service.generate_notes(id, template_id) {
+        Ok(n) => n,
+        Err(e) => return fail(json, e.to_string()),
+    };
     succeed(
         json,
         json!({"ok": true, "id": id, "template": template_id, "notes": notes}),
@@ -428,41 +406,18 @@ fn cmd_notes(id: i64, template_id: &str, json: bool) -> ExitCode {
 }
 
 fn cmd_trio(id: i64, name: Option<&str>, desc: Option<&str>, json: bool) -> ExitCode {
-    let store = match open_store() {
+    let service = match open_service() {
         Ok(s) => s,
         Err(e) => return fail(json, e),
     };
-    let detail = match store.get_session(id) {
-        Ok(d) => d,
-        Err(e) => return fail(json, format!("读取会话 #{id} 失败: {e}")),
-    };
-    let mgr = match talksage_config::ConfigManager::load(None, None) {
-        Ok(m) => std::sync::Arc::new(m),
-        Err(e) => return fail(json, format!("配置加载失败: {e}")),
-    };
-    let Some(llm) = TalkSageService::build_llm(&mgr) else {
-        return fail(
-            json,
-            "未配置 LLM（请设置 llm.providers.<provider>.api_key）".into(),
-        );
-    };
-    let hub = talksage_pipeline::KnowledgeHub::new(mgr.clone());
-    let knowledge = {
-        let q = talksage_notes::build_knowledge_query(name, desc, &detail.key_points, &detail.segments);
-        hub.block_for_query(&q, 8)
-    };
-    let gen = talksage_notes::TrioGenerator::new(llm);
-    let trio = match gen.generate(&detail.segments, &detail.key_points, name, desc, &knowledge) {
+    let trio = match service.generate_trio_notes(id, name, desc) {
         Ok(t) => t,
-        Err(e) => return fail(json, format!("智能纪要生成失败: {e}")),
+        Err(e) => return fail(json, e.to_string()),
     };
     let value = match serde_json::to_value(&trio) {
         Ok(v) => v,
         Err(e) => return fail(json, format!("序列化纪要失败: {e}")),
     };
-    if let Err(e) = store.set_trio(id, &value.to_string()) {
-        return fail(json, format!("保存智能纪要失败: {e}"));
-    }
     succeed(
         json,
         json!({"ok": true, "id": id, "trio": value}),

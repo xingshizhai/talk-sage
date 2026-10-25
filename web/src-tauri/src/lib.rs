@@ -332,27 +332,9 @@ fn save_config(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    if let Some(plugins) = updates.get("plugins") {
-        let issues = talksage_plugins::validate_plugin_updates(plugins);
-        if !issues.is_empty() {
-            let details = issues.iter().map(ToString::to_string).collect::<Vec<_>>().join("；");
-            return Err(format!("插件配置无效：{details}"));
-        }
-    }
-    // 记录本次保存涉及的顶层 key，方便排查配置未生效问题
-    let keys: Vec<&str> = updates.as_object().map(|m| m.keys().map(String::as_str).collect()).unwrap_or_default();
-    log::info!("save_config: 收到配置更新 keys={keys:?}");
-    state
-        .config
-        .update(|c| {
-            talksage_config::apply_updates(c, &updates);
-        })
-        .map_err(|e| format!("保存配置失败: {e}"))?;
-    // 记录保存后实际生效的代理，验证 network 字段是否正确写入
+    state.service.save_config(&updates).map_err(|e| e.to_string())?;
     let proxy_after = state.config.snapshot().network.proxy_url().map(str::to_string).unwrap_or_default();
     log::info!("save_config: 配置已写入磁盘 proxy={proxy_after:?}");
-    state.service.knowledge().invalidate();
-    state.service.knowledge().refresh();
     // 录音目录可在设置页修改，保存后同步刷新 asset scope。
     allow_recording_assets(&app, &state.config)?;
     Ok(())
@@ -846,59 +828,17 @@ fn list_notes_templates() -> Vec<serde_json::Value> {
 /// 按模板生成纪要并保存到会话。
 #[tauri::command]
 fn generate_notes(session_id: i64, template_id: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
-    let Some(llm) = TalkSageService::build_llm(&state.config) else {
-        return Err("未配置 LLM（请设置 llm.providers.<provider>.api_key）".into());
-    };
-    let Some(template) = talksage_notes::get_template(&template_id) else {
-        return Err(format!("未知模板: {template_id}"));
-    };
-    let detail = state.sessions.get_session(session_id).map_err(|e| e.to_string())?;
-    let knowledge = {
-        let q = talksage_notes::build_knowledge_query(
-            detail.title.as_deref(),
-            None,
-            &detail.key_points,
-            &detail.segments,
-        );
-        state.service.knowledge().block_for_query(&q, 8)
-    };
-    let gen = talksage_notes::NotesGenerator::new(llm);
-    let notes = gen
-        .generate(&detail.segments, &detail.terms, &detail.translations, &detail.key_points, &template, &knowledge)
-        .map_err(|e| format!("纪要生成失败: {e}"))?;
-    state
-        .sessions
-        .set_notes(session_id, &notes)
-        .map_err(|e| format!("保存纪要失败: {e}"))?;
-    Ok(notes)
+    state.service.generate_notes(session_id, &template_id).map_err(|e| e.to_string())
 }
 
 /// 三段式智能纪要（概述 / 归属要点 / 行动项；借鉴 Call.md summary-generator），保存到会话。
 #[tauri::command]
 fn generate_trio_notes(session_id: i64, meeting_name: Option<String>, meeting_description: Option<String>, state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let Some(llm) = TalkSageService::build_llm(&state.config) else {
-        return Err("未配置 LLM（请设置 llm.providers.<provider>.api_key）".into());
-    };
-    let detail = state.sessions.get_session(session_id).map_err(|e| e.to_string())?;
-    let knowledge = {
-        let q = talksage_notes::build_knowledge_query(
-            meeting_name.as_deref().or(detail.title.as_deref()),
-            meeting_description.as_deref(),
-            &detail.key_points,
-            &detail.segments,
-        );
-        state.service.knowledge().block_for_query(&q, 8)
-    };
-    let gen = talksage_notes::TrioGenerator::new(llm);
-    let trio = gen
-        .generate(&detail.segments, &detail.key_points, meeting_name.as_deref(), meeting_description.as_deref(), &knowledge)
-        .map_err(|e| format!("智能纪要生成失败: {e}"))?;
-    let json = serde_json::to_value(&trio).map_err(|e| e.to_string())?;
-    state
-        .sessions
-        .set_trio(session_id, &json.to_string())
-        .map_err(|e| format!("保存智能纪要失败: {e}"))?;
-    Ok(json)
+    let trio = state
+        .service
+        .generate_trio_notes(session_id, meeting_name.as_deref(), meeting_description.as_deref())
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(&trio).map_err(|e| e.to_string())
 }
 
 /// 导出会话为 Markdown 单文件（转写 + 纪要 + 指标 + 质量；借鉴 Call.md markdown-export），
@@ -1163,11 +1103,7 @@ async fn start_file_import(
 /// 整理会中已落库要点（历史详情；无 LLM 时返回错误，前端提示）。
 #[tauri::command]
 fn generate_highlights(session_id: i64, state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
-    let Some(llm) = TalkSageService::build_llm(&state.config) else {
-        return Err("未配置 LLM（请设置 llm.providers.<provider>.api_key）".into());
-    };
-    let detail = state.sessions.get_session(session_id).map_err(|e| e.to_string())?;
-    talksage_notes::generate_highlights(&detail.key_points, &detail.segments, &llm).map_err(|e| format!("要点整理失败: {e}"))
+    state.service.generate_highlights(session_id).map_err(|e| e.to_string())
 }
 
 /// 验证 LLM 连接（设置页「检查」按钮）：用指定 provider（可带表单未保存的

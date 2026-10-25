@@ -30,6 +30,7 @@ pub mod runtime;
 mod session_writer;
 mod segment;
 pub mod service;
+pub mod session_ops;
 pub mod speaker;
 mod speaker_assignment;
 mod speaker_change;
@@ -38,6 +39,7 @@ mod statistics;
 
 pub use runtime::SessionRuntime;
 pub use service::{ClientCapture, RecoveryReport, RunningListen, StartListen, TalkSageService};
+pub use session_ops::{OpError, SaveConfigError};
 pub use knowledge::KnowledgeHub;
 
 use input_scheduler::{poll_audio, AudioPoll, FilePacer, RoundRobin};

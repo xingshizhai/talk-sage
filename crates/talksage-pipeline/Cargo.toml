@@ -11,6 +11,7 @@ talksage-audio = { path = "../talksage-audio" }
 talksage-asr = { path = "../talksage-asr" }
 talksage-plugins = { path = "../talksage-plugins" }
 talksage-llm = { path = "../talksage-llm" }
+talksage-notes = { path = "../talksage-notes" }
 talksage-knowledge = { path = "../talksage-knowledge" }
 talksage-session = { path = "../talksage-session" }
 talksage-config = { path = "../talksage-config" }

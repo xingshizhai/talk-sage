@@ -23,8 +23,7 @@ use tokio::sync::broadcast;
 use talksage_asr::{EngineKind, EnginePool};
 use talksage_config::ConfigManager;
 use talksage_core::DomainEvent;
-use talksage_notes::NotesGenerator;
-use talksage_pipeline::{RunningListen, StartListen, TalkSageService};
+use talksage_pipeline::{OpError, RunningListen, SaveConfigError, StartListen, TalkSageService};
 use talksage_session::SessionStore;
 
 /// 共享服务状态。
@@ -558,28 +557,25 @@ async fn save_config_api(
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    if let Some(plugins) = updates.get("plugins") {
-        let issues = talksage_plugins::validate_plugin_updates(plugins);
-        if !issues.is_empty() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "invalid plugin config", "issues": issues })),
-            )
-                .into_response();
-        }
-    }
-    match state
-        .config
-        .update(|c| {
-            talksage_config::apply_updates(c, &updates);
-        }) {
-        Ok(()) => {
-            state.service.knowledge().invalidate();
-            state.service.knowledge().refresh();
-            (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
-        }
+    match state.service.save_config(&updates) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(SaveConfigError::InvalidPlugins(issues)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid plugin config", "issues": issues })),
+        )
+            .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     }
+}
+
+/// 会话用例错误 → HTTP 响应。
+fn op_error_response(e: OpError) -> axum::response::Response {
+    let status = match &e {
+        OpError::NotConfigured(_) | OpError::Invalid(_) => StatusCode::BAD_REQUEST,
+        OpError::NotFound(_) => StatusCode::NOT_FOUND,
+        OpError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
 }
 
 async fn list_sessions_api(State(state): State<ServerState>, headers: axum::http::HeaderMap) -> impl IntoResponse {
@@ -928,31 +924,9 @@ async fn generate_notes_api(
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let Some(llm) = TalkSageService::build_llm(&state.config) else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "未配置 LLM" }))).into_response();
-    };
-    let Some(template) = talksage_notes::get_template(&body.template_id) else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "未知模板" }))).into_response();
-    };
-    let Ok(detail) = state.sessions.get_session(id) else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "会话不存在" }))).into_response();
-    };
-    let knowledge = {
-        let q = talksage_notes::build_knowledge_query(
-            detail.title.as_deref(),
-            None,
-            &detail.key_points,
-            &detail.segments,
-        );
-        state.service.knowledge().block_for_query(&q, 8)
-    };
-    let gen = NotesGenerator::new(llm);
-    match gen.generate(&detail.segments, &detail.terms, &detail.translations, &detail.key_points, &template, &knowledge) {
-        Ok(notes) => {
-            let _ = state.sessions.set_notes(id, &notes);
-            (StatusCode::OK, Json(serde_json::json!({ "notes": notes }))).into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    match state.service.generate_notes(id, &body.template_id) {
+        Ok(notes) => (StatusCode::OK, Json(serde_json::json!({ "notes": notes }))).into_response(),
+        Err(e) => op_error_response(e),
     }
 }
 
@@ -966,29 +940,12 @@ async fn generate_trio_notes_api(
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let Some(llm) = TalkSageService::build_llm(&state.config) else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "未配置 LLM" }))).into_response();
-    };
-    let Ok(detail) = state.sessions.get_session(id) else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "会话不存在" }))).into_response();
-    };
-    let knowledge = {
-        let q = talksage_notes::build_knowledge_query(
-            body.meeting_name.as_deref().or(detail.title.as_deref()),
-            body.meeting_description.as_deref(),
-            &detail.key_points,
-            &detail.segments,
-        );
-        state.service.knowledge().block_for_query(&q, 8)
-    };
-    let gen = talksage_notes::TrioGenerator::new(llm);
-    match gen.generate(&detail.segments, &detail.key_points, body.meeting_name.as_deref(), body.meeting_description.as_deref(), &knowledge) {
-        Ok(trio) => {
-            let json = serde_json::to_value(&trio).unwrap_or_default();
-            let _ = state.sessions.set_trio(id, &json.to_string());
-            (StatusCode::OK, Json(json)).into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    match state
+        .service
+        .generate_trio_notes(id, body.meeting_name.as_deref(), body.meeting_description.as_deref())
+    {
+        Ok(trio) => (StatusCode::OK, Json(serde_json::to_value(&trio).unwrap_or_default())).into_response(),
+        Err(e) => op_error_response(e),
     }
 }
 
@@ -1064,15 +1021,9 @@ async fn generate_highlights_api(State(state): State<ServerState>, headers: axum
     if !token_ok(&state, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "unauthorized" }))).into_response();
     }
-    let Some(llm) = TalkSageService::build_llm(&state.config) else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "未配置 LLM" }))).into_response();
-    };
-    let Ok(detail) = state.sessions.get_session(id) else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "会话不存在" }))).into_response();
-    };
-    match talksage_notes::generate_highlights(&detail.key_points, &detail.segments, &llm) {
+    match state.service.generate_highlights(id) {
         Ok(points) => (StatusCode::OK, Json(serde_json::json!({ "points": points }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => op_error_response(e),
     }
 }
 

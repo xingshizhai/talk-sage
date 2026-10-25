@@ -4848,6 +4848,7 @@ dependencies = [
  "talksage-core",
  "talksage-knowledge",
  "talksage-llm",
+ "talksage-notes",
  "talksage-plugins",
  "talksage-session",
  "tokio",
