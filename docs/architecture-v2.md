@@ -230,7 +230,7 @@ flowchart LR
   ```
 - **段级接口**：`SegmentEngine`（流式与离线同一 trait）
   - Qwen3-ASR：`accept` 只攒音频，VAD 段结束 `finish()` 整段识别（无 partial）
-  - Whisper large-v3-turbo Q5_0：Apple Silicon 上通过 whisper.cpp/Metal 运行；其他平台 `selectable=false`。段与段之间只把本流上一句已落库文本的末尾附在热词提示后，不累积整场上文（见[实时转写 §3.4](real-time-transcription.md)）
+  - Whisper large-v3-turbo Q5_0：Apple Silicon 上通过 whisper.cpp/Metal 运行；其他平台 `selectable=false`。`initial_prompt` 只放热词，不带上一句转写（见[实时转写 §3.4](real-time-transcription.md)）
   - Paraformer / Zipformer / 旧 sherpa Whisper：只保留内部解析与自动化测试兼容，不出现在产品模型目录
   - 云端 `AliyunEngine`：`accept` 推送 PCM 至阿里云 WebSocket，服务端自带 VAD，`finish()` 等待 SentenceEnd
 - **GPU 加速**：`GpuBackend::detect()` 运行时检测

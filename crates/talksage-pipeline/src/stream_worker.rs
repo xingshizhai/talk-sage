@@ -78,8 +78,6 @@ pub(crate) struct StreamWorker {
     origin_ms: u64,
     /// 段级引擎的强制切分阈值（ms）；0 = 不限制。
     pub(crate) force_segment_ms: u64,
-    /// 本流上一句已定稿文本的尾巴。下一次 whisper.cpp 解码附在热词后面。
-    context_tail: String,
 }
 
 impl StreamWorker {
@@ -260,7 +258,6 @@ impl StreamWorker {
             clock: AudioClock::new(talksage_audio::TARGET_SAMPLE_RATE),
             origin_ms,
             force_segment_ms: 0,
-            context_tail: String::new(),
         })
     }
 
@@ -613,7 +610,7 @@ impl StreamWorker {
             seg_audio: std::mem::take(&mut self.seg_audio),
         };
         if let Some(asr) = &mut self.asr {
-            asr.request_finish(meta, self.context_tail.clone());
+            asr.request_finish(meta);
         }
         self.asr_generation = self.asr_generation.wrapping_add(1);
         self.reset_segment_state();
@@ -649,7 +646,6 @@ impl StreamWorker {
 
             let seg_start_ms = ts_ms.saturating_sub(duration_ms);
             let mut offset_ms: u64 = 0;
-            let mut committed = String::new();
             let sub_count = sub_segments.len();
             for (i, (sub_text, sub_dur)) in sub_segments.into_iter().enumerate() {
                 if sub_text.is_empty() {
@@ -694,7 +690,6 @@ impl StreamWorker {
                     // filter 之后的数据。否则第一个做改写的 filter（脱敏/标点/规范化）
                     // 一上线，落库与 sink 的文本就会和插件、words/questions 静默错位。
                     let seg = filtered_segment(&ev).unwrap_or(seg);
-                    committed.push_str(&seg.text);
                     self.statistics.record_committed_segment(&seg.text);
                     emit(ev);
                     // on_final（插件触发）仅在最后一个子段触发，与单段行为一致。
@@ -704,9 +699,6 @@ impl StreamWorker {
                         }
                     }
                 }
-            }
-            if !committed.is_empty() {
-                self.context_tail = talksage_asr::bounded_context_tail(&committed);
             }
         }
     }

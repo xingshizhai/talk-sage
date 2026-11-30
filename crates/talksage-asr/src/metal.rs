@@ -41,10 +41,8 @@ pub struct WhisperMetalEngine {
     state: WhisperState,
     buffer: Vec<f32>,
     threads: i32,
-    /// 会议热词。每次解码都保留，不随段替换。
+    /// 会议热词。只放词表，不放上一句转写：转写进提示后会被模型复读。
     hotwords_prompt: String,
-    /// 本流上一句尾巴。每次 `finish` 前由管道写入，用完即清。
-    segment_hint: String,
     language: Option<String>,
     kind: crate::EngineKind,
 }
@@ -78,7 +76,6 @@ impl WhisperMetalEngine {
             buffer: Vec::new(),
             threads: num_threads.max(1),
             hotwords_prompt: options.hotwords.join("，"),
-            segment_hint: String::new(),
             language: options.language.clone(),
             kind,
         })
@@ -104,7 +101,7 @@ impl WhisperMetalEngine {
                 params.set_detect_language(true);
             }
         }
-        // 不沿用解码器里积累的整场历史。上文只来自本次拼好的热词和一句尾巴。
+        // 不沿用上一句。initial_prompt 只放热词；放转写文本时，弱音频会把提示词再输出一遍。
         params.set_no_context(true);
         params.set_single_segment(false);
         params.set_no_timestamps(true);
@@ -112,10 +109,8 @@ impl WhisperMetalEngine {
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
-        let prompt = crate::compose_whisper_prompt(&self.hotwords_prompt, &self.segment_hint);
-        self.segment_hint.clear();
-        if !prompt.is_empty() {
-            params.set_initial_prompt(&prompt);
+        if !self.hotwords_prompt.is_empty() {
+            params.set_initial_prompt(&self.hotwords_prompt);
         }
 
         let started = Instant::now();
@@ -148,13 +143,8 @@ impl SegmentEngine for WhisperMetalEngine {
         })
     }
 
-    fn set_segment_hint(&mut self, hint: &str) {
-        self.segment_hint = hint.trim().to_string();
-    }
-
     fn reset(&mut self) {
         self.buffer.clear();
-        self.segment_hint.clear();
     }
 
     fn kind(&self) -> EngineKind {

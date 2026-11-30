@@ -50,74 +50,8 @@ pub trait SegmentEngine: Send {
     fn finish(&mut self) -> String;
     /// 清空当前段状态（新一句开始）。
     fn reset(&mut self);
-    /// 本段解码前的有界上文。默认忽略。
-    ///
-    /// whisper.cpp 用来在热词之后附上本流上一句的尾巴；Qwen3 与阿里云没有对应入口。
-    fn set_segment_hint(&mut self, _hint: &str) {}
     /// 引擎类型标识。
     fn kind(&self) -> EngineKind;
-}
-
-/// 送进下一段解码器的上文长度。只留一句尾巴，避免整场历史把专有名词和幻觉一起带进去。
-pub const SEGMENT_CONTEXT_CHARS: usize = 24;
-
-/// 取已定稿文本的末尾，作为下一段的提示。空文本和纯标点返回空串。
-pub fn bounded_context_tail(text: &str) -> String {
-    let trimmed = text.trim();
-    let meaningful = trimmed.trim_matches(|c: char| c.is_whitespace() || is_context_punctuation(c));
-    let count = meaningful.chars().count();
-    if count == 0 {
-        return String::new();
-    }
-    if count <= SEGMENT_CONTEXT_CHARS {
-        return meaningful.to_string();
-    }
-    meaningful.chars().skip(count - SEGMENT_CONTEXT_CHARS).collect()
-}
-
-fn is_context_punctuation(c: char) -> bool {
-    matches!(
-        c,
-        '。' | '！' | '？' | '；' | '，' | '、' | '：' | '.' | '!' | '?' | ';' | ',' | ':'
-    )
-}
-
-/// whisper.cpp 的 `initial_prompt`：热词在前，上一句尾巴在后，中间用句号隔开。
-pub fn compose_whisper_prompt(hotwords: &str, hint: &str) -> String {
-    match (hotwords.trim().is_empty(), hint.trim().is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => hotwords.trim().to_string(),
-        (true, false) => hint.trim().to_string(),
-        (false, false) => format!("{}。{}", hotwords.trim(), hint.trim()),
-    }
-}
-
-#[cfg(test)]
-mod context_tail_tests {
-    use super::{bounded_context_tail, compose_whisper_prompt, SEGMENT_CONTEXT_CHARS};
-
-    #[test]
-    fn tail_keeps_a_short_sentence_and_trims_punctuation() {
-        assert_eq!(bounded_context_tail("  弱网络数据传输。"), "弱网络数据传输");
-        assert_eq!(bounded_context_tail("。。。"), "");
-        assert_eq!(bounded_context_tail(""), "");
-    }
-
-    #[test]
-    fn tail_keeps_only_the_last_clause_window() {
-        let text = "甲".repeat(SEGMENT_CONTEXT_CHARS + 8);
-        let tail = bounded_context_tail(&text);
-        assert_eq!(tail.chars().count(), SEGMENT_CONTEXT_CHARS);
-        assert!(text.ends_with(&tail));
-    }
-
-    #[test]
-    fn prompt_keeps_hotwords_when_a_tail_is_attached() {
-        assert_eq!(compose_whisper_prompt("MOQ，SLA", ""), "MOQ，SLA");
-        assert_eq!(compose_whisper_prompt("", "弱网络数据传输"), "弱网络数据传输");
-        assert_eq!(compose_whisper_prompt("MOQ，SLA", "弱网络数据传输"), "MOQ，SLA。弱网络数据传输");
-        assert_eq!(compose_whisper_prompt("  ", "  "), "");
-    }
 }
 
 /// 流式识别引擎接口：喂音频块 → 增量出字。
