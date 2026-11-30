@@ -216,6 +216,9 @@ Windows 锁屏会使 WASAPI 设备失效。麦克风回调停止后，管道大�
   （`force_segment_ms = if user_engine.is_streaming() { 0 } else { scene.asr_segment_ms }`）。
 - 强制切分发生在当前音频块**送入 ASR 之后**（旧实现在 finish 前 return，会整块丢掉
   切点附近的音频，表现为句尾字消失）。
+- whisper.cpp 在下一段的 `initial_prompt` 里，热词之后附上**本流**上一句已经落库的文本末尾
+  24 字（`bounded_context_tail`）。`no_context` 仍为 true，解码器不保留整场历史。
+  被短段抑制丢掉的文本不进入这个尾巴。Qwen3 与阿里云没有对应入口，提示会被忽略。
 - 想获得逐字上屏，需要切到流式引擎（Paraformer/Zipformer）或阿里云云端模式。
 
 ### 3.5 有界队列与背压

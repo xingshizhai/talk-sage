@@ -35,7 +35,8 @@ pub(crate) struct FinishMeta {
 pub(crate) enum AsrCmd {
     /// 音频块 + 所属段代号（结果回来时带回，用于丢弃已切段的旧 partial）。
     Accept(Vec<f32>, u64),
-    Finish(Box<FinishMeta>),
+    /// 收尾当前段。`hint` 是本流上一句已定稿文本的尾巴，whisper.cpp 会放进提示；其他引擎忽略。
+    Finish(Box<FinishMeta>, String),
     Reset,
     Stop,
 }
@@ -96,7 +97,8 @@ impl AsrChannel {
                             }
                         }
                         AsrCmd::Reset => engine.reset(),
-                        AsrCmd::Finish(meta) => {
+                        AsrCmd::Finish(meta, hint) => {
+                            engine.set_segment_hint(&hint);
                             let text = terminology.correct(engine.finish().trim());
                             let subs = match &punct {
                                 // 标点恢复同样是一次模型推理，一并留在这条线程上
@@ -142,8 +144,8 @@ impl AsrChannel {
     ///
     /// 用阻塞 send：`Finish` 必须排在它之前的音频块之后被处理，否则段尾会
     /// 落到下一段里。队列满时这里会等 ASR 线程腾出槽位（它是保序消费的）。
-    pub(crate) fn request_finish(&mut self, meta: FinishMeta) {
-        if self.tx.send(AsrCmd::Finish(Box::new(meta))).is_ok() {
+    pub(crate) fn request_finish(&mut self, meta: FinishMeta, hint: String) {
+        if self.tx.send(AsrCmd::Finish(Box::new(meta), hint)).is_ok() {
             self.pending += 1;
         }
     }
