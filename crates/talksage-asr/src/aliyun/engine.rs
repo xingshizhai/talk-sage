@@ -25,6 +25,8 @@ pub struct AliyunEngine {
     runtime: Handle,
     session: Option<AliyunSession>,
     current_partial: String,
+    /// 账号或网关拒绝后不再重连。重连也只会得到同一个错误。
+    fatal_error: Option<String>,
 }
 
 struct AliyunSession {
@@ -61,10 +63,14 @@ impl AliyunEngine {
             runtime,
             session: None,
             current_partial: String::new(),
+            fatal_error: None,
         }
     }
 
     fn ensure_session(&mut self) -> anyhow::Result<()> {
+        if let Some(error) = &self.fatal_error {
+            anyhow::bail!("阿里云 ASR 已停止: {error}");
+        }
         if self.session.is_some() {
             return Ok(());
         }
@@ -156,6 +162,7 @@ impl AliyunEngine {
 
     fn drain_events(&mut self) {
         let mut failed = false;
+        let mut errors = Vec::new();
         if let Some(ref mut sess) = self.session {
             while let Ok(evt) = sess.rx.try_recv() {
                 match evt {
@@ -164,7 +171,7 @@ impl AliyunEngine {
                     AliyunEvent::Final(t) => self.current_partial = t,
                     AliyunEvent::Error(e) => {
                         failed = true;
-                        log::warn!("阿里云 ASR 事件错误，将在下一音频块重连: {e}");
+                        errors.push(e);
                     }
                 }
             }
@@ -172,11 +179,46 @@ impl AliyunEngine {
         if failed {
             self.session = None;
         }
+        for error in errors {
+            self.note_error(error);
+        }
     }
+
+    fn note_error(&mut self, error: String) {
+        if cloud_error_is_fatal(&error) {
+            if self.fatal_error.is_none() {
+                log::error!(
+                    "阿里云 ASR 已停止，不再重连: {error}。本机有可用 GPU 时，将 asr_mode 设为 auto 或 local 后重新开始监听"
+                );
+                self.fatal_error = Some(error);
+            }
+            return;
+        }
+        if !error.contains("IDLE_TIMEOUT") {
+            log::warn!("阿里云 ASR 事件错误，将在下一音频块重连: {error}");
+        }
+    }
+}
+
+/// 账号、鉴权、试用额度这类错误重连不会恢复。
+fn cloud_error_is_fatal(error: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "FREE_TRIAL_EXPIRED",
+        "INVALID_APPKEY",
+        "APPKEY_NOT_EXIST",
+        "FORBIDDEN",
+        "UNAUTHORIZED",
+        "InvalidAccessKeyId",
+        "SignatureDoesNotMatch",
+    ];
+    MARKERS.iter().any(|marker| error.contains(marker))
 }
 
 impl crate::SegmentEngine for AliyunEngine {
     fn accept(&mut self, samples: &[f32]) -> Option<String> {
+        if self.fatal_error.is_some() {
+            return None;
+        }
         if let Err(e) = self.ensure_session() {
             log::error!("阿里云 ASR 建连失败: {e}");
             return None;
@@ -193,6 +235,9 @@ impl crate::SegmentEngine for AliyunEngine {
     }
 
     fn finish(&mut self) -> String {
+        if self.fatal_error.is_some() {
+            return String::new();
+        }
         if let Some(ref sess) = self.session {
             let _ = sess.tx.try_send(SessionCmd::Stop);
         }
@@ -203,22 +248,23 @@ impl crate::SegmentEngine for AliyunEngine {
         let deadline = started + FINISH_GRACE;
         let mut final_text = self.current_partial.clone();
         let mut got_final = false;
+        let mut failed: Option<String> = None;
         if let Some(ref mut sess) = self.session {
             while std::time::Instant::now() < deadline {
                 match sess.rx.try_recv() {
                     Ok(AliyunEvent::Final(t)) => { final_text = t; got_final = true; break; }
                     Ok(AliyunEvent::Partial(t)) => { final_text = t; }
                     Ok(AliyunEvent::Error(e)) => {
-                        // IDLE_TIMEOUT 在无语音段时属正常结束，不需要警告
-                        if !e.contains("IDLE_TIMEOUT") {
-                            log::warn!("finish 时收到错误: {e}");
-                        }
+                        failed = Some(e);
                         break;
                     }
                     Ok(AliyunEvent::Ready) => {}
                     Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
                 }
             }
+        }
+        if let Some(error) = failed {
+            self.note_error(error);
         }
         // 只在真的等满宽限期时才告警：收到 Error（如 IDLE_TIMEOUT）提前退出属正常
         if !got_final && started.elapsed() >= FINISH_GRACE {
@@ -325,6 +371,14 @@ mod tests {
         let msg = build_stop_message("my-appkey", "task-uuid-001");
         let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
         assert_eq!(v["header"]["name"], "StopTranscription");
+    }
+
+    #[test]
+    fn trial_expiry_is_fatal_and_idle_timeout_is_not() {
+        assert!(cloud_error_is_fatal("Gateway:FREE_TRIAL_EXPIRED:The free trial has expired!"));
+        assert!(cloud_error_is_fatal("INVALID_APPKEY"));
+        assert!(!cloud_error_is_fatal("IDLE_TIMEOUT"));
+        assert!(!cloud_error_is_fatal(""));
     }
 
     #[test]

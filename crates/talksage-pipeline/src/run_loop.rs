@@ -153,8 +153,9 @@ pub(crate) fn run_loop(
         // 段级引擎（whisper.cpp）设置强制切分阈值
         w.force_segment_ms = cfg.force_segment_ms;
         log::info!(
-            "流[{}] ASR 切段策略: engine={} max_segment_ms={}",
+            "流[{}] ASR 切段策略: route={} engine={} max_segment_ms={}",
             sc.speaker_label,
+            cfg.asr_route.display_name(),
             sc.engine_kind.display_name(),
             w.force_segment_ms,
         );

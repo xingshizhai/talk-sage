@@ -637,7 +637,11 @@ impl TalkSageService {
             }
             log::info!("whisper.cpp GPU 路由已选择（{}），用户流={} 客户流={}", gpu_backend.display_name(), user_engine_kind.display_name(), client_engine_kind.display_name());
         }
-        let user_engine = req.user_engine.unwrap_or(user_engine_kind);
+        let user_engine = if asr_route == talksage_asr::AsrRoute::AliyunCloud {
+            EngineKind::AliyunCloud
+        } else {
+            req.user_engine.unwrap_or(user_engine_kind)
+        };
         let vad_model = model_dir.join("silero-vad").join("silero_vad.onnx");
         let user_model = model_dir.join(user_engine.model_dir_name());
         if !vad_model.is_file() {
@@ -658,7 +662,11 @@ impl TalkSageService {
             None
         };
 
-        let client_engine = client_engine_kind;
+        let client_engine = if asr_route == talksage_asr::AsrRoute::AliyunCloud {
+            EngineKind::AliyunCloud
+        } else {
+            client_engine_kind
+        };
         let client_model = model_dir.join(client_engine.model_dir_name());
         let client = Self::resolve_client_input(scene.client_enabled, &req.client).and_then(|input| {
             if asr_route != talksage_asr::AsrRoute::AliyunCloud
